@@ -1,15 +1,35 @@
 # Repo lint checks
 
-Lint checks that run in CI in addition to ruff and yapf. Each check is a
-standalone script with no third-party dependencies.
+Lint checks that run in CI in addition to ruff. Each custom lint script has no
+third-party dependencies; `yapf_lint.py` wraps the installed `yapf` formatter.
 
-`./run_tests.sh -l` runs these checks along with ruff and yapf. In CI, it runs
+`./run_tests.sh -l` runs these checks along with ruff. In CI, it runs
 in the lint step of [cloudbuild.py.yaml](../../cloudbuild.py.yaml).
 
 | Check | Script |
 |---|---|
+| YAPF formatting (`.py`/`.pyi` discovery + largest-first scheduling) | [yapf_lint.py](yapf_lint.py) |
 | absl flags registered on import | [absl_flags_lint.py](absl_flags_lint.py) |
 | Provenance MCF validation & manifest parity | [provenance_mcf_lint.py](provenance_mcf_lint.py) |
+
+## YAPF formatting wrapper
+
+Running `yapf -r .` directly inspects every non-Python file in the repo to check
+for Python shebangs, reading hundreds of megabytes of CSV, MCF, JSON, and Excel
+data files on every run. [yapf_lint.py](yapf_lint.py) keeps `.yapfignore` as the
+single source of truth for exclusions, collects only `.py`/`.pyi` files, orders
+the largest files first to reduce parallel tail latency, and delegates
+formatting to `yapf.FormatFiles`.
+
+### Running only this check
+
+```bash
+# Check the whole repo.
+python3 tools/lint/yapf_lint.py
+
+# Format specific files or folders in place.
+python3 tools/lint/yapf_lint.py --in-place path/to/script.py path/to/folder
+```
 
 ## absl flags registered on import
 

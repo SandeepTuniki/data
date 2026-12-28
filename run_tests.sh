@@ -51,7 +51,7 @@ function run_py_lint_fix {
   # Applies only safe fixes; remaining issues are reported for manual fixes.
   ruff check --fix . || true
   echo "#### Fixing Python code"
-  yapf -r -i -p --style=google .
+  PYTHONUNBUFFERED=1 python3 tools/lint/yapf_lint.py --in-place
 }
 
 function run_ruff_lint {
@@ -83,14 +83,7 @@ function run_ruff_lint {
 function run_yapf_lint {
   echo ""
   echo "#### [2/4] YAPF format ($(yapf --version) | style: google | .yapfignore)"
-  local start=$SECONDS
-  if yapf -r --diff -p --style=google .; then
-    echo "YAPF format check passed ($((SECONDS - start))s)."
-    return 0
-  fi
-  echo "YAPF format check failed ($((SECONDS - start))s)."
-  echo "ERROR: Fix formatting errors by running ./run_tests.sh -f" >&2
-  return 1
+  PYTHONUNBUFFERED=1 python3 tools/lint/yapf_lint.py
 }
 
 function run_absl_flags_lint {

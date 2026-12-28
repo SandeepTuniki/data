@@ -1,5 +1,12 @@
+# Large static/generated lookup tables and test fixtures.
 util/aa_isocode2dcid.py
 util/county_to_dcid.py
+util/naics_codes.py
+util/soc_codes_names.py
+tools/statvar_importer/place/test_data/http_cache.py
+
+# Generated protobuf code (also excluded in ruff.toml).
+*_pb2.py
 
 scripts/*/*/scratch
 scripts/*/*/*/scratch
@@ -8,6 +15,11 @@ scripts/*/*/*/*/*/scratch
 
 .git/
 */.git/
+
+__pycache__/
+*/__pycache__/
+.ruff_cache/
+*/.ruff_cache/
 
 .env/
 */.env/
