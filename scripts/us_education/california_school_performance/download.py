@@ -33,6 +33,7 @@ Usage:
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import as_completed
+import contextlib
 import csv
 from datetime import datetime
 import io
@@ -219,22 +220,16 @@ def probe_url_exists(url: str, timeout: int = 10, max_retries: int = 3) -> bool:
                     return False
                 logging.warning('HTTP error %d probing %s (attempt %d/%d)',
                                 resp.status_code, url, attempt + 1, max_retries)
-                if attempt < max_retries - 1 and resp.status_code in (429, 500,
-                                                                      502, 503,
-                                                                      504):
-                    time.sleep(2**attempt)
-                    continue
-                return False
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    return False
         except requests.exceptions.RequestException as e:
             logging.warning('Network error probing %s (attempt %d/%d): %s', url,
                             attempt + 1, max_retries, e)
-            if attempt < max_retries - 1:
-                time.sleep(2**attempt)
-                continue
-            return False
         except Exception as e:
             logging.warning('Unexpected error probing %s: %s', url, e)
             return False
+        if attempt < max_retries - 1:
+            time.sleep(2**attempt)
     return False
 
 
@@ -258,9 +253,7 @@ def discover_year_urls(
                          year, all_groups, all_students)
             return (all_groups, all_students)
 
-    if year in KNOWN_YEAR_URL_MAP:
-        return KNOWN_YEAR_URL_MAP[year]
-    return None
+    return KNOWN_YEAR_URL_MAP.get(year)
 
 
 def get_all_available_years(data_mode: str = 'all_groups') -> list[int]:
@@ -325,10 +318,9 @@ def resolve_place_dcid(county_code: str,
     """Resolves a California CDS code triplet to its Data Commons place DCID."""
     if school_map is None:
         school_map = get_school_code_map()
-    c_code = county_code.strip().zfill(2) if county_code.strip() else '00'
-    d_code = district_code.strip().zfill(
-        5) if district_code.strip() else '00000'
-    s_code = school_code.strip().zfill(7) if school_code.strip() else '0000000'
+    c_code = county_code.strip().zfill(2)
+    d_code = district_code.strip().zfill(5)
+    s_code = school_code.strip().zfill(7)
     ca_id = f'CA-{c_code}{d_code}-{s_code}'
     if ca_id in school_map:
         return school_map[ca_id]
@@ -338,6 +330,63 @@ def resolve_place_dcid(county_code: str,
         if c_code.isdigit() and 1 <= int(c_code) <= 58:
             return f'geoId/06{int(c_code) * 2 - 1:03d}'
     return ca_id
+
+
+_REQUIRED_COLUMNS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (('Test Year',), 'Test Year'),
+    (('Student Group ID', 'Subgroup ID'), 'Student Group ID / Subgroup ID'),
+    (('Grade',), 'Grade'),
+    (('Test ID', 'Test Id'), 'Test ID / Test Id'),
+    (
+        (
+            'Total Students Tested',
+            'Students Tested',
+            'Total Students Tested with Scores',
+            'Students with Scores',
+        ),
+        'Total Students Tested / Students Tested',
+    ),
+    (('Mean Scale Score',), 'Mean Scale Score'),
+    (
+        ('Percentage Standard Exceeded', 'Percentage Advanced'),
+        'Percentage Standard Exceeded / Percentage Advanced',
+    ),
+    (
+        ('Percentage Standard Met', 'Percentage Proficient'),
+        'Percentage Standard Met / Percentage Proficient',
+    ),
+    (
+        (
+            'Percentage Standard Met and Above',
+            'Percentage Proficient and Above',
+            'Percentage Proficient and Advanced',
+        ),
+        'Percentage Standard Met and Above / Percentage Proficient and Above',
+    ),
+    (
+        ('Percentage Standard Nearly Met', 'Percentage Developing'),
+        'Percentage Standard Nearly Met / Percentage Developing',
+    ),
+    (
+        ('Percentage Standard Not Met', 'Percentage Minimal'),
+        'Percentage Standard Not Met / Percentage Minimal',
+    ),
+)
+
+
+def _extract_cell(row: list[str], idx: int) -> str:
+    """Returns a stripped, unquoted cell value, or '' if idx is out of bounds."""
+    if 0 <= idx < len(row):
+        return row[idx].strip().strip('"')
+    return ''
+
+
+def _is_state_or_county_entity(type_id: str, d_code: str, s_code: str) -> bool:
+    """Returns True when a row represents a state or county entity."""
+    if type_id:
+        return type_id in ('4', '5')
+    return bool(d_code and s_code and set(d_code) == {'0'} and
+                set(s_code) == {'0'})
 
 
 def normalize_and_filter_stream(
@@ -372,93 +421,58 @@ def normalize_and_filter_stream(
     s_idx = _idx('School Code')
     type_idx = _idx('Type ID')
     place_idx = _idx('Place')
-    yr_idx = _idx('Test Year')
-    gid_idx = _idx('Student Group ID', 'Subgroup ID')
-    gr_idx = _idx('Grade')
-    tid_idx = _idx('Test ID', 'Test Id')
-    tested_idx = _idx(
-        'Total Students Tested',
-        'Students Tested',
-        'Total Students Tested with Scores',
-        'Students with Scores',
-    )
-    mean_idx = _idx('Mean Scale Score')
-    exc_idx = _idx('Percentage Standard Exceeded', 'Percentage Advanced')
-    met_idx = _idx('Percentage Standard Met', 'Percentage Proficient')
-    met_abv_idx = _idx(
-        'Percentage Standard Met and Above',
-        'Percentage Proficient and Above',
-        'Percentage Proficient and Advanced',
-    )
-    nearly_idx = _idx('Percentage Standard Nearly Met', 'Percentage Developing')
-    not_met_idx = _idx('Percentage Standard Not Met', 'Percentage Minimal')
 
     missing_cols = []
     if place_idx < 0 and (c_idx < 0 or d_idx < 0 or s_idx < 0):
         missing_cols.append(
             'Place or (County Code, District Code, School Code)')
-    if yr_idx < 0:
-        missing_cols.append('Test Year')
-    if gid_idx < 0:
-        missing_cols.append('Student Group ID / Subgroup ID')
-    if gr_idx < 0:
-        missing_cols.append('Grade')
-    if tid_idx < 0:
-        missing_cols.append('Test ID / Test Id')
-    if tested_idx < 0:
-        missing_cols.append('Total Students Tested / Students Tested')
-    if mean_idx < 0:
-        missing_cols.append('Mean Scale Score')
-    if exc_idx < 0:
-        missing_cols.append(
-            'Percentage Standard Exceeded / Percentage Advanced')
-    if met_idx < 0:
-        missing_cols.append('Percentage Standard Met / Percentage Proficient')
-    if met_abv_idx < 0:
-        missing_cols.append(
-            'Percentage Standard Met and Above / Percentage Proficient and Above'
-        )
-    if nearly_idx < 0:
-        missing_cols.append(
-            'Percentage Standard Nearly Met / Percentage Developing')
-    if not_met_idx < 0:
-        missing_cols.append('Percentage Standard Not Met / Percentage Minimal')
+
+    required_indices = []
+    for aliases, label in _REQUIRED_COLUMNS:
+        idx = _idx(*aliases)
+        required_indices.append(idx)
+        if idx < 0:
+            missing_cols.append(label)
+
     if missing_cols:
         raise ValueError(
             f'Missing required CAASPP columns {missing_cols} in header: {raw_header}'
         )
 
+    (
+        yr_idx,
+        gid_idx,
+        gr_idx,
+        tid_idx,
+        tested_idx,
+        mean_idx,
+        exc_idx,
+        met_idx,
+        met_abv_idx,
+        nearly_idx,
+        not_met_idx,
+    ) = required_indices
+
     if school_map is None:
         school_map = get_school_code_map()
 
-    def _clean_metric(idx: int, n_cols: int, row: list[str]) -> str:
-        if 0 <= idx < n_cols:
-            val = row[idx].strip().strip('"')
-            return '' if val == '*' else val
-        return ''
+    def _clean_metric(row: list[str], idx: int) -> str:
+        val = _extract_cell(row, idx)
+        return '' if val == '*' else val
 
     for r in reader:
-        n_cols = len(r)
-        if n_cols == 0:
+        if not r:
             continue
 
-        c_code = r[c_idx].strip().strip('"') if 0 <= c_idx < n_cols else ''
-        d_code = r[d_idx].strip().strip('"') if 0 <= d_idx < n_cols else ''
-        s_code = r[s_idx].strip().strip('"') if 0 <= s_idx < n_cols else ''
+        c_code = _extract_cell(r, c_idx)
+        d_code = _extract_cell(r, d_idx)
+        s_code = _extract_cell(r, s_idx)
 
-        if not keep_all_entities:
-            type_id = (r[type_idx].strip().strip('"')
-                       if 0 <= type_idx < n_cols else '')
-            if type_id:
-                if type_id not in ('4', '5'):
-                    continue
-            else:
-                if not (d_code and s_code and set(d_code) == {'0'} and
-                        set(s_code) == {'0'}):
-                    continue
+        if not keep_all_entities and not _is_state_or_county_entity(
+                _extract_cell(r, type_idx), d_code, s_code):
+            continue
 
-        place = (r[place_idx].strip().strip('"')
-                 if 0 <= place_idx < n_cols else '')
+        place = _extract_cell(r, place_idx)
         if not place:
             place = resolve_place_dcid(c_code, d_code, s_code, school_map)
 
@@ -467,17 +481,17 @@ def normalize_and_filter_stream(
             d_code.zfill(5) if d_code else '',
             s_code.zfill(7) if s_code else '',
             place,
-            r[yr_idx].strip().strip('"') if 0 <= yr_idx < n_cols else '',
-            r[gid_idx].strip().strip('"') if 0 <= gid_idx < n_cols else '',
-            r[gr_idx].strip().strip('"') if 0 <= gr_idx < n_cols else '',
-            r[tid_idx].strip().strip('"') if 0 <= tid_idx < n_cols else '',
-            _clean_metric(tested_idx, n_cols, r),
-            _clean_metric(mean_idx, n_cols, r),
-            _clean_metric(exc_idx, n_cols, r),
-            _clean_metric(met_idx, n_cols, r),
-            _clean_metric(met_abv_idx, n_cols, r),
-            _clean_metric(nearly_idx, n_cols, r),
-            _clean_metric(not_met_idx, n_cols, r),
+            _extract_cell(r, yr_idx),
+            _extract_cell(r, gid_idx),
+            _extract_cell(r, gr_idx),
+            _extract_cell(r, tid_idx),
+            _clean_metric(r, tested_idx),
+            _clean_metric(r, mean_idx),
+            _clean_metric(r, exc_idx),
+            _clean_metric(r, met_idx),
+            _clean_metric(r, met_abv_idx),
+            _clean_metric(r, nearly_idx),
+            _clean_metric(r, not_met_idx),
         ]
 
 
@@ -529,10 +543,8 @@ def download_and_process_year(
             logging.warning(
                 'Corrupt or incomplete archive detected; re-downloading: %s',
                 raw_zip_path)
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(raw_zip_path)
-            except OSError:
-                pass
         logging.info('Fetching Year %d raw zip: %s', year, url)
         if not download_file(url=url,
                              output_folder=raw_dir,
@@ -581,7 +593,7 @@ def download_and_process_year(
         os.replace(temp_out.name, out_file)
     except Exception:
         temp_out.close()
-        if os.path.exists(temp_out.name):
+        with contextlib.suppress(OSError):
             os.unlink(temp_out.name)
         raise
 
@@ -641,7 +653,7 @@ def run(
 
     year_to_file: dict[int, str] = {}
     failed_years = []
-    max_workers = min(len(years), 6) if years else 1
+    max_workers = max(1, min(len(years), 6))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_year = {
             executor.submit(
@@ -698,14 +710,12 @@ def run(
             temp_master.close()
             os.replace(temp_master.name, master_file)
             for nf in all_normalized_files:
-                if nf != master_file and os.path.exists(nf):
-                    try:
+                if nf != master_file:
+                    with contextlib.suppress(OSError):
                         os.unlink(nf)
-                    except OSError:
-                        pass
         except Exception as e:
             temp_master.close()
-            if os.path.exists(temp_master.name):
+            with contextlib.suppress(OSError):
                 os.unlink(temp_master.name)
             raise RuntimeError(
                 f'Failed to write master normalized file {master_file}: {e}'
@@ -717,7 +727,7 @@ def run(
         single_file = all_normalized_files[0]
         if single_file != master_file:
             temp_link = f'{master_file}.tmp'
-            if os.path.exists(temp_link):
+            with contextlib.suppress(OSError):
                 os.unlink(temp_link)
             try:
                 os.link(single_file, temp_link)
