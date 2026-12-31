@@ -25,7 +25,8 @@ How to run:
     python3 rbi_sdp_download.py
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
+import contextlib
 import io
 import json
 import os
@@ -64,6 +65,7 @@ SDP_SECTION_KEYWORD = 'STATE DOMESTIC PRODUCT'
 HANDBOOK_TITLE_KEYWORD = 'HANDBOOK OF STATISTICS ON INDIAN STATES'
 
 REQUIRED_XLSX_ZIP_MEMBERS = ('[Content_Types].xml', 'xl/workbook.xml')
+_SOFT_404_TITLE_RE = re.compile(r'404|page not found|error|unauthorised')
 
 DEFAULT_HEADERS = {
     'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
@@ -192,8 +194,7 @@ def _check_not_soft_404(response: requests.Response, url: str) -> None:
     soup = BeautifulSoup(response.content, 'html.parser')
     title_text = soup.title.get_text(' ',
                                      strip=True).lower() if soup.title else ''
-    if any(marker in title_text
-           for marker in ('404', 'page not found', 'error', 'unauthorised')):
+    if _SOFT_404_TITLE_RE.search(title_text):
         raise RuntimeError(
             f'Soft error page returned from {url}: title={title_text!r}')
     if 'page cannot be found' in text_lower and 'handbook' not in text_lower:
@@ -251,24 +252,17 @@ def _publish_xlsx_directory(staged_dir: str, target_dir: str) -> list[str]:
     return published
 
 
-def _remove_stale_pdfs(download_dir: str,
-                       keep_filename: str | None = None) -> None:
-    """Removes obsolete *.pdf files in download_dir from prior runs."""
+def _remove_stale_files(
+        download_dir: str,
+        suffix: str,
+        keep_filenames: Collection[str] = frozenset(),
+) -> None:
+    """Removes obsolete files with `suffix` in download_dir from prior runs."""
     if not os.path.isdir(download_dir):
         return
     for existing in os.listdir(download_dir):
-        if existing.lower().endswith('.pdf') and existing != keep_filename:
-            existing_path = os.path.join(download_dir, existing)
-            if os.path.isfile(existing_path):
-                os.remove(existing_path)
-
-
-def _remove_stale_xlsx(download_dir: str) -> None:
-    """Removes obsolete *.xlsx files when switching to combined PDF mode."""
-    if not os.path.isdir(download_dir):
-        return
-    for existing in os.listdir(download_dir):
-        if existing.lower().endswith('.xlsx'):
+        if (existing.lower().endswith(suffix) and
+                existing not in keep_filenames):
             existing_path = os.path.join(download_dir, existing)
             if os.path.isfile(existing_path):
                 os.remove(existing_path)
@@ -276,9 +270,7 @@ def _remove_stale_xlsx(download_dir: str) -> None:
 
 def _is_excel_href(href: str | None) -> bool:
     """Returns True if href URL path ends with .xls or .xlsx."""
-    if not href:
-        return False
-    return urlparse(href).path.lower().endswith(('.xls', '.xlsx'))
+    return urlparse(href or '').path.lower().endswith(('.xls', '.xlsx'))
 
 
 def find_sdp_excel_links(soup: BeautifulSoup,
@@ -352,15 +344,12 @@ def find_sdp_excel_links(soup: BeautifulSoup,
 
 def _is_pdf_href(href: str | None) -> bool:
     """Returns True if href URL path ends with .pdf."""
-    if not href:
-        return False
-    return urlparse(href).path.lower().endswith('.pdf')
+    return urlparse(href or '').path.lower().endswith('.pdf')
 
 
 def find_handbook_pdf_url(soup: BeautifulSoup, base_url: str) -> str | None:
     """Finds the combined Handbook of Statistics on Indian States PDF link."""
-    tables = soup.find_all('table', class_='tablebg')
-    search_roots = tables if tables else [soup]
+    search_roots = soup.find_all('table', class_='tablebg') or [soup]
 
     fallback_pdf: str | None = None
     for root in search_roots:
@@ -397,11 +386,8 @@ def _validate_excel_bytes(content: bytes, url: str) -> None:
             f'Invalid Excel file signature from {url}: got {snippet!r}')
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            names = set(archive.namelist())
-            missing_members = [
-                member for member in REQUIRED_XLSX_ZIP_MEMBERS
-                if member not in names
-            ]
+            missing_members = sorted(
+                set(REQUIRED_XLSX_ZIP_MEMBERS) - set(archive.namelist()))
             if missing_members:
                 raise RuntimeError(
                     f'ZIP downloaded from {url} is missing required XLSX '
@@ -517,8 +503,7 @@ def _fetch_via_selenium(
         service = (webdriver.ChromeService(
             executable_path='/usr/bin/chromedriver')
                    if os.path.exists('/usr/bin/chromedriver') else None)
-        driver = (webdriver.Chrome(service=service, options=options)
-                  if service else webdriver.Chrome(options=options))
+        driver = webdriver.Chrome(service=service, options=options)
         try:
             driver.set_page_load_timeout(REQUEST_TIMEOUT_SECS)
             try:
@@ -559,6 +544,12 @@ def _fetch_via_selenium(
                     downloaded_path, content = download_result
                     try:
                         validator(content, url)
+                        logging.info(
+                            'Headless Chromium downloaded %s (%d bytes)',
+                            url,
+                            len(content),
+                        )
+                        return content
                     except (UnsupportedExcelFormatError, PermanentHttpError):
                         raise
                     except RuntimeError as exc:
@@ -569,70 +560,59 @@ def _fetch_via_selenium(
                             url,
                             exc,
                         )
-                        try:
+                        with contextlib.suppress(FileNotFoundError):
                             os.remove(downloaded_path)
-                        except FileNotFoundError:
-                            pass
-                    else:
-                        logging.info(
-                            'Headless Chromium downloaded %s (%d bytes)',
-                            url,
-                            len(content),
-                        )
-                        return content
 
                 elapsed = time.monotonic() - start_time
-                download_in_progress = _has_in_progress_download(tmp_dl_dir)
-                if (elapsed >= 10 and not tried_cookie_fetch and
-                        not download_in_progress):
-                    cookies = {
-                        c['name']: c['value']
-                        for c in driver.get_cookies()
-                        if 'name' in c and 'value' in c
-                    }
-                    if cookies:
-                        tried_cookie_fetch = True
-                        try:
-                            ua = driver.execute_script(
-                                'return navigator.userAgent;')
-                            cookie_bytes = _fetch_via_curl_cffi(
-                                url,
-                                referer=referer,
-                                cookies=cookies,
-                                user_agent=ua,
-                            )
-                            validator(cookie_bytes, url)
-                            logging.info(
-                                'Downloaded %s via curl_cffi with browser '
-                                'cookies (%d bytes)',
-                                url,
-                                len(cookie_bytes),
-                            )
-                            return cookie_bytes
-                        except (UnsupportedExcelFormatError,
-                                PermanentHttpError):
-                            raise
-                        except Exception as exc:  # pylint: disable=broad-except
-                            logging.warning(
-                                'Browser-cookie fetch failed for %s: %s',
-                                url,
-                                exc,
-                            )
-                        continue
+                if not _has_in_progress_download(tmp_dl_dir):
+                    if elapsed >= 10 and not tried_cookie_fetch:
+                        cookies = {
+                            c['name']: c['value']
+                            for c in driver.get_cookies()
+                            if 'name' in c and 'value' in c
+                        }
+                        if cookies:
+                            tried_cookie_fetch = True
+                            try:
+                                ua = driver.execute_script(
+                                    'return navigator.userAgent;')
+                                cookie_bytes = _fetch_via_curl_cffi(
+                                    url,
+                                    referer=referer,
+                                    cookies=cookies,
+                                    user_agent=ua,
+                                )
+                                validator(cookie_bytes, url)
+                                logging.info(
+                                    'Downloaded %s via curl_cffi with browser '
+                                    'cookies (%d bytes)',
+                                    url,
+                                    len(cookie_bytes),
+                                )
+                                return cookie_bytes
+                            except (UnsupportedExcelFormatError,
+                                    PermanentHttpError):
+                                raise
+                            except Exception as exc:  # pylint: disable=broad-except
+                                logging.warning(
+                                    'Browser-cookie fetch failed for %s: %s',
+                                    url,
+                                    exc,
+                                )
+                            continue
 
-                if (elapsed >= 15 and not retried_nav and
-                        not download_in_progress):
-                    retried_nav = True
-                    logging.info(
-                        'Re-navigating headless Chromium to %s after '
-                        'challenge wait',
-                        url,
-                    )
-                    driver.get(url)
+                    if elapsed >= 15 and not retried_nav:
+                        retried_nav = True
+                        logging.info(
+                            'Re-navigating headless Chromium to %s after '
+                            'challenge wait',
+                            url,
+                        )
+                        driver.get(url)
 
                 time.sleep(1.0)
 
-            page_title = driver.title if driver else ''
+            page_title = driver.title
             raise RuntimeError(
                 f'Headless Chromium timed out after {timeout_secs}s '
                 f'downloading {url} (last title={page_title!r})')
@@ -739,12 +719,8 @@ def download_state_tables(
         config = json.load(config_file)
 
     base_url = config['base_url']
-    if output_dir_override:
-        download_dir = output_dir_override
-    else:
-        raw_dir = config['download_dir']
-        download_dir = (raw_dir if os.path.isabs(raw_dir) else os.path.join(
-            SCRIPT_DIR, raw_dir))
+    download_dir = output_dir_override or os.path.join(SCRIPT_DIR,
+                                                       config['download_dir'])
     os.makedirs(download_dir, exist_ok=True)
 
     owns_session = session is None
@@ -773,7 +749,7 @@ def download_state_tables(
                 download_dir,
                 referer=base_url,
             )
-            _remove_stale_pdfs(download_dir)
+            _remove_stale_files(download_dir, '.pdf')
             logging.info('Published %d Excel table(s) to %s', len(published),
                          download_dir)
             return published
@@ -805,8 +781,10 @@ def download_state_tables(
         clean_pdf_name = sanitize_filename(pdf_basename)
         pdf_path = os.path.join(download_dir, clean_pdf_name)
         _write_bytes_atomically(pdf_path, pdf_bytes)
-        _remove_stale_pdfs(download_dir, keep_filename=clean_pdf_name)
-        _remove_stale_xlsx(download_dir)
+        _remove_stale_files(download_dir,
+                            '.pdf',
+                            keep_filenames={clean_pdf_name})
+        _remove_stale_files(download_dir, '.xlsx')
         logging.info(
             'Saved raw Handbook PDF to %s (%d bytes); run '
             'rbi_sdp_preprocess.py to extract SDP Excel tables.',
