@@ -184,6 +184,11 @@ def parse_bootstrap_chunks(raw_text: str) -> list[dict[str, Any]]:
     return chunks
 
 
+def _str_field(rec: dict[str, Any], key: str) -> str:
+    """Extracts a string field from a Tableau dict, stripping whitespace."""
+    return str(rec.get(key) or '').strip()
+
+
 def discover_controls(
     zones: dict[str, Any],
     sheet_id: str = '',
@@ -199,9 +204,10 @@ def discover_controls(
 
     for zid, zone in zones.items():
         pmh = zone.get('presModelHolder') or {}
+        worksheet = zone.get('worksheet') or ''
         if 'parameterControl' in pmh:
             pc = pmh['parameterControl']
-            caption = (pc.get('fieldCaption') or '').strip().lower()
+            caption = _str_field(pc, 'fieldCaption').lower()
             param_name = pc.get('parameterName') or ''
             if caption and param_name:
                 params_by_caption[caption] = param_name
@@ -209,11 +215,10 @@ def discover_controls(
         if 'quickFilterDisplay' in pmh and not qf_zone_id:
             qf = pmh['quickFilterDisplay'].get('quickFilter') or {}
             qf_zone_id = str(zid)
-            qf_worksheet = zone.get('worksheet') or ''
+            qf_worksheet = worksheet
             qf_fn = qf.get('fn') or ''
             latest_selection = qf.get('selectionSummary')
 
-        worksheet = zone.get('worksheet') or ''
         if 'visual' in pmh and worksheet.startswith('Table-'):
             table_zone_id = str(zid)
             table_worksheet = worksheet
@@ -224,7 +229,7 @@ def discover_controls(
     if not qf_zone_id or not qf_fn:
         raise RuntimeError(
             f'No quickFilter control discovered for sheet {sheet_id!r}.')
-    if not table_zone_id or not table_worksheet:
+    if not table_zone_id:
         raise RuntimeError(
             f'No Table-* visual zone discovered for sheet {sheet_id!r}.')
 
@@ -308,11 +313,11 @@ def decode_viz_table(
     rows: list[dict[str, Any]] = []
     for pane_idx, pane_obj in enumerate(pane_list):
         viz_pane_cols = pane_obj.get('vizPaneColumns') or []
-        mapped_cols: list[tuple[str, str, dict[str, Any]]] = []
+        mapped_cols: list[tuple[str, str, list[Any]]] = []
         nrows = 0
 
         for col in viz_cols:
-            caption = (col.get('fieldCaption') or '').strip()
+            caption = _str_field(col, 'fieldCaption')
             if not caption:
                 continue
             data_type = col.get('dataType') or 'cstring'
@@ -320,28 +325,22 @@ def decode_viz_table(
                     col.get('paneIndices') or [],
                     col.get('columnIndices') or [],
             ):
-                if p_idx == pane_idx and 0 <= c_idx < len(viz_pane_cols):
-                    col_pane = viz_pane_cols[c_idx]
-                    mapped_cols.append((caption, data_type, col_pane))
-                    nrows = max(
-                        nrows,
-                        len(col_pane.get('aliasIndices') or []),
-                        len(col_pane.get('valueIndices') or []),
-                    )
+                if p_idx != pane_idx or not (0 <= c_idx < len(viz_pane_cols)):
+                    continue
+                col_pane = viz_pane_cols[c_idx]
+                alias_indices = col_pane.get('aliasIndices') or []
+                val_indices = col_pane.get('valueIndices') or []
+                if data_type in ('integer', 'real'):
+                    indices = val_indices or alias_indices
+                else:
+                    indices = alias_indices or val_indices
+                mapped_cols.append((caption, data_type, indices))
+                nrows = max(nrows, len(alias_indices), len(val_indices))
 
         for row_idx in range(nrows):
             record: dict[str, Any] = {}
-            for caption, data_type, col_pane in mapped_cols:
-                val_indices = col_pane.get('valueIndices') or []
-                alias_indices = col_pane.get('aliasIndices') or []
-                if data_type in ('integer', 'real') and val_indices:
-                    idx = val_indices[row_idx]
-                elif alias_indices:
-                    idx = alias_indices[row_idx]
-                elif val_indices:
-                    idx = val_indices[row_idx]
-                else:
-                    idx = None
+            for caption, data_type, indices in mapped_cols:
+                idx = indices[row_idx] if indices else None
                 record[caption] = _resolve_lookup_value(flat_lookup, data_type,
                                                         idx)
             rows.append(record)
@@ -351,7 +350,7 @@ def decode_viz_table(
 
 def format_trade_value(val: Any) -> str:
     """Formats a trade value to up to 6 decimals without trailing zeros."""
-    if val is None or val == '':
+    if val in (None, ''):
         return ''
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         formatted = f'{val:.6f}'.rstrip('0').rstrip('.')
@@ -404,17 +403,16 @@ def _accumulate_rows(
         year = int(year_raw)
         years_seen.add(year)
 
-        country = str(rec.get('Country') or '').strip()
-        flow_val = str(rec.get('Flow') or '').strip()
-        unit = str(rec.get('Unit') or '').strip()
-        product = str(rec.get('Product') or '').strip()
+        country = _str_field(rec, 'Country')
+        flow_val = _str_field(rec, 'Flow')
+        unit = _str_field(rec, 'Unit')
+        product = _str_field(rec, 'Product')
         trade_val = rec.get('SUM(Trade Value )')
 
         if partner_type == 'country':
             key = (country, flow_val, unit, product)
         else:
-            classification = str(rec.get('Product Classification') or
-                                 '').strip()
+            classification = _str_field(rec, 'Product Classification')
             key = (product, flow_val, country, classification, unit)
 
         row_map.setdefault(key, {})[year] = trade_val
@@ -450,7 +448,7 @@ def iter_raw_events(raw_path: str) -> Iterator[dict[str, Any]]:
 
 
 def _apply_command_response(
-    payload: dict[str, Any],
+    raw_body: str | None,
     *,
     seg_store: dict[str, dict[str, list[Any]]],
     qf_zone_id: str,
@@ -458,6 +456,7 @@ def _apply_command_response(
     state: dict[str, Any],
 ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
     """Applies one VizQL command delta to offline replay state."""
+    payload = json.loads(raw_body or '{}')
     apm = (payload.get('vqlCmdResponse', {}).get(
         'layoutStatus', {}).get('applicationPresModel') or {})
     update_data_segments(seg_store, apm.get('dataDictionary'))
@@ -482,6 +481,28 @@ def _apply_command_response(
             state['latest_table_viz_data'] = fresh_viz_data
 
     return apm, fresh_selection, fresh_viz_data
+
+
+def _resolve_slice_output(
+    idx: int,
+    apm: dict[str, Any],
+    fresh_selection: str | None,
+    fresh_viz_data: dict[str, Any] | None,
+    state: dict[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolves (selection, viz_data) for one select_filter_index response."""
+    latest_selection = state['latest_selection']
+    if latest_selection in (None, '(None)'):
+        return None, None
+    if 'workbookPresModel' not in apm:
+        if idx == 0 and state['latest_table_viz_data'] is not None:
+            return latest_selection, state['latest_table_viz_data']
+        return None, None
+    if idx == 0:
+        return latest_selection, state['latest_table_viz_data']
+    if fresh_viz_data is not None:
+        return latest_selection, fresh_viz_data
+    return fresh_selection, None
 
 
 def preprocess_slice_table(
@@ -521,8 +542,6 @@ def preprocess_slice_table(
 
     for event in iter_raw_events(capture_path):
         event_type = event.get('event')
-        if event_type in ('metadata', 'start_session'):
-            continue
         if event_type == 'bootstrap_session':
             chunks = parse_bootstrap_chunks(event.get('body') or '')
             zones = (chunks[0].get('worldUpdate', {}).get(
@@ -548,14 +567,15 @@ def preprocess_slice_table(
                 'presModelHolder', {}).get('genVizDataPresModel'))
             continue
 
+        if event_type not in ('set_parameter', 'select_filter_index'):
+            continue
+        if controls is None:
+            raise RuntimeError(
+                f'{event_type} appeared before bootstrap_session in '
+                f'{capture_path!r}.')
         if event_type == 'set_parameter':
-            if controls is None:
-                raise RuntimeError(
-                    f'set_parameter appeared before bootstrap_session in '
-                    f'{capture_path!r}.')
-            payload = json.loads(event.get('body') or '{}')
             _apply_command_response(
-                payload,
+                event.get('body'),
                 seg_store=seg_store,
                 qf_zone_id=controls['qf_zone_id'],
                 table_zone_id=controls['table_zone_id'],
@@ -563,87 +583,59 @@ def preprocess_slice_table(
             )
             continue
 
-        if event_type == 'select_filter_index':
-            if controls is None:
-                raise RuntimeError(
-                    f'select_filter_index appeared before bootstrap_session in '
-                    f'{capture_path!r}.')
-            idx = int(event['idx'])
-            if max_slices > 0 and idx >= max_slices:
-                break
+        idx = int(event['idx'])
+        if max_slices > 0 and idx >= max_slices:
+            break
 
-            payload = json.loads(event.get('body') or '{}')
-            apm, fresh_selection, fresh_viz_data = _apply_command_response(
-                payload,
-                seg_store=seg_store,
-                qf_zone_id=controls['qf_zone_id'],
-                table_zone_id=controls['table_zone_id'],
-                state=state,
-            )
+        apm, fresh_selection, fresh_viz_data = _apply_command_response(
+            event.get('body'),
+            seg_store=seg_store,
+            qf_zone_id=controls['qf_zone_id'],
+            table_zone_id=controls['table_zone_id'],
+            state=state,
+        )
+        selection, viz_data = _resolve_slice_output(idx, apm, fresh_selection,
+                                                    fresh_viz_data, state)
 
-            selection: str | None
-            viz_data: dict[str, Any] | None
-            if 'workbookPresModel' not in apm:
-                if (idx == 0 and
-                        state['latest_selection'] not in (None, '(None)') and
-                        state['latest_table_viz_data'] is not None):
-                    selection = state['latest_selection']
-                    viz_data = state['latest_table_viz_data']
-                else:
-                    selection, viz_data = None, None
-            elif state['latest_selection'] in (None, '(None)'):
-                selection, viz_data = state['latest_selection'], None
-            elif idx == 0:
-                selection = state['latest_selection']
-                viz_data = (fresh_viz_data if fresh_viz_data is not None else
-                            state['latest_table_viz_data'])
-            elif fresh_viz_data is not None:
-                selection = state['latest_selection']
-                viz_data = fresh_viz_data
-            elif fresh_selection is None:
-                selection, viz_data = None, None
-            else:
-                selection, viz_data = fresh_selection, None
-
-            if selection in (None, '(None)'):
-                break
-            if max_slices == 0 and idx >= MAX_FILTER_SLICES:
-                raise RuntimeError(
-                    f'Tableau quick-filter domain exceeded MAX_FILTER_SLICES '
-                    f'({MAX_FILTER_SLICES}) for partner_type={partner_type!r}, '
-                    f'flow={flow!r}; aborting to prevent silent data '
-                    f'truncation.')
-            if viz_data is None:
-                logging.warning(
-                    'No table vizData returned for %s/%s slice idx=%d (%s); '
-                    'skipping slice.',
-                    partner_type,
-                    flow,
-                    idx,
-                    selection,
-                )
-                continue
-
-            decoded = decode_viz_table(seg_store, viz_data)
-            if not decoded:
-                logging.warning(
-                    'Empty decoded table for %s/%s slice idx=%d (%s).',
-                    partner_type,
-                    flow,
-                    idx,
-                    selection,
-                )
-                continue
-            _accumulate_rows(partner_type, decoded, row_map, years_seen)
-            slices_decoded += 1
-            logging.info(
-                'Decoded %s/%s slice %d (%s): %d rows.',
+        if selection in (None, '(None)'):
+            break
+        if max_slices == 0 and idx >= MAX_FILTER_SLICES:
+            raise RuntimeError(
+                f'Tableau quick-filter domain exceeded MAX_FILTER_SLICES '
+                f'({MAX_FILTER_SLICES}) for partner_type={partner_type!r}, '
+                f'flow={flow!r}; aborting to prevent silent data '
+                f'truncation.')
+        if viz_data is None:
+            logging.warning(
+                'No table vizData returned for %s/%s slice idx=%d (%s); '
+                'skipping slice.',
                 partner_type,
                 flow,
                 idx,
                 selection,
-                len(decoded),
             )
+            continue
+
+        decoded = decode_viz_table(seg_store, viz_data)
+        if not decoded:
+            logging.warning(
+                'Empty decoded table for %s/%s slice idx=%d (%s).',
+                partner_type,
+                flow,
+                idx,
+                selection,
+            )
+            continue
+        _accumulate_rows(partner_type, decoded, row_map, years_seen)
+        slices_decoded += 1
+        logging.info(
+            'Decoded %s/%s slice %d (%s): %d rows.',
+            partner_type,
+            flow,
+            idx,
+            selection,
+            len(decoded),
+        )
 
     header = COUNTRY_HEADER if partner_type == 'country' else GEO_REGION_HEADER
     csv_rows: list[list[str]] = []
@@ -658,7 +650,7 @@ def preprocess_slice_table(
                 continue
             csv_rows.append([*row_key, str(year), formatted_val])
 
-    if slices_decoded == 0 or not row_map or not years_seen or not csv_rows:
+    if not csv_rows:
         raise RuntimeError(
             f'No observations decoded for partner_type={partner_type!r}, '
             f'flow={flow!r} (slices_decoded={slices_decoded}).')
@@ -706,16 +698,17 @@ def preprocess_all(
     return written_paths
 
 
+def _parse_csv_flag(raw: str) -> list[str]:
+    """Splits a comma-separated flag string into non-empty stripped values."""
+    return [item.strip() for item in raw.split(',') if item.strip()]
+
+
 def main(_) -> None:
-    flows = [f.strip() for f in FLAGS.flows.split(',') if f.strip()]
-    partner_types = [
-        p.strip() for p in FLAGS.partner_types.split(',') if p.strip()
-    ]
     preprocess_all(
         raw_dir=FLAGS.raw_dir,
         output_dir=FLAGS.output_dir,
-        flows=flows,
-        partner_types=partner_types,
+        flows=_parse_csv_flag(FLAGS.flows),
+        partner_types=_parse_csv_flag(FLAGS.partner_types),
         max_slices=FLAGS.max_slices,
     )
 
