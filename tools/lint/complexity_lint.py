@@ -162,7 +162,6 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
     ),
     225: (
         'scripts/us_census/pep/pep_by_srh/process.py',
-        'statvar_imports/israel_census/download_script_test.py',
         'statvar_imports/us_census/economic_census/process.py',
         'tools/statvar_importer/stat_var_test_runner.py',
     ),
