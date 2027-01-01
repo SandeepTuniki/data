@@ -25,7 +25,6 @@ schema, alongside `output/dynamic_world_flood_s2_places.mcf` for Spanner
 `genmcf` place-existence validation.
 """
 
-from concurrent import futures
 import csv
 import datetime
 import glob
@@ -51,11 +50,16 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_SCRIPT_DIR)))
 _UTIL_DIR = os.path.join(_REPO_ROOT, 'util')
 _EE_SCRIPTS_DIR = os.path.join(_REPO_ROOT, 'scripts', 'earthengine')
 
-for _path in (_REPO_ROOT, _UTIL_DIR, _EE_SCRIPTS_DIR):
+for _path in (_REPO_ROOT, _UTIL_DIR, _EE_SCRIPTS_DIR, _SCRIPT_DIR):
     if _path not in sys.path:
         sys.path.append(_path)
 
 import download_util_script  # pylint: disable=wrong-import-position
+
+try:
+    from . import s2_consolidation  # pylint: disable=wrong-import-position
+except ImportError:
+    import s2_consolidation  # pylint: disable=wrong-import-position
 
 _DW_COLLECTION_ID = 'GOOGLE/DYNAMICWORLD/V1'
 _DEFAULT_LAND_MASK_ASSET = 'UMD/hansen/global_forest_change_2025_v1_13'
@@ -71,17 +75,16 @@ _DEFAULT_LEGACY_RASTER_GCS_PREFIX = (
 _LEGACY_RASTER_FILENAME_TEMPLATE = (
     'ee_image_dynamic_world-band_water-r_max-mask_land-s_1000-from_'
     '{month}-01-raster_csv.csv')
-_PROVENANCE_DCID = 'dc/base/DynamicWorld_Floods'
-_KG_CACHE_FILENAME = 'known_kg_s2_cells.txt'
-_DEFAULT_KG_CHECK_BATCH_SIZE = 1000
-_DEFAULT_KG_CHECK_WORKERS = 8
-_S2_SVOBS_HEADER = [
-    'observationAbout',
-    'observationDate',
-    'observationPeriod',
-    'area',
-]
+_DEFAULT_KG_CHECK_BATCH_SIZE = s2_consolidation._DEFAULT_KG_CHECK_BATCH_SIZE
+_DEFAULT_KG_CHECK_WORKERS = s2_consolidation._DEFAULT_KG_CHECK_WORKERS
+_S2_SVOBS_HEADER = s2_consolidation._S2_SVOBS_HEADER
 _DEFAULT_SUBPROCESS_TIMEOUT_SECS = 3600
+
+_atomic_write_path = s2_consolidation._atomic_write_path
+_csv_has_data_rows = s2_consolidation._csv_has_data_rows
+_is_nonempty_file = s2_consolidation._is_nonempty_file
+_map_concurrent = s2_consolidation._map_concurrent
+_write_s2_places_mcf = s2_consolidation._write_s2_places_mcf
 
 _FLAGS = flags.FLAGS
 _EE_INIT_LOCK = threading.Lock()
@@ -390,19 +393,6 @@ def _get_http_session() -> requests.Session:
     return session
 
 
-def _csv_has_data_rows(csv_path: str) -> bool:
-    """Returns True if csv_path exists and has at least one non-header row."""
-    if not csv_path or not os.path.exists(csv_path) or os.path.getsize(
-            csv_path) == 0:
-        return False
-    with open(csv_path, 'r', encoding='utf-8', newline='') as fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
-        if not header:
-            return False
-        return next(reader, None) is not None
-
-
 def _download_with_util_atomic(
     url: str,
     target_path: str,
@@ -471,8 +461,7 @@ def _download_single_tile(
     """Downloads one GeoTIFF tile or returns None if the tile has no flood pixels."""
     tile_path = os.path.join(geotiff_dir,
                              _format_tile_name(start_date, end_date, tile))
-    if skip_existing and os.path.exists(tile_path) and os.path.getsize(
-            tile_path) > 0:
+    if skip_existing and _is_nonempty_file(tile_path):
         if not _tile_has_flood_pixels(tile_path):
             os.remove(tile_path)
             return None
@@ -585,155 +574,36 @@ def download_earthengine_tiles(
     if ee_module is None:
         ee_module = init_earth_engine(ee_project)
 
-    workers = max(1, min(max_workers, len(tiles)))
-    results: Dict[int, str] = {}
-    if workers == 1:
-        for idx, tile in enumerate(tiles, start=1):
-            path = _download_single_tile(
-                idx=idx,
-                total_tiles=len(tiles),
-                tile=tile,
-                geotiff_dir=geotiff_dir,
-                start_date=start_date,
-                end_date=end_date,
-                scale=scale,
-                water_threshold=water_threshold,
-                land_mask_asset=land_mask_asset,
-                skip_existing=skip_existing,
-                retry_tries=retry_tries,
-                retry_delay=retry_delay,
-                retry_backoff=retry_backoff,
-                ee_module=ee_module,
-            )
-            if path:
-                results[idx] = path
-    else:
-        with futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_idx = {
-                executor.submit(
-                    _download_single_tile,
-                    idx,
-                    len(tiles),
-                    tile,
-                    geotiff_dir,
-                    start_date,
-                    end_date,
-                    scale,
-                    water_threshold,
-                    land_mask_asset,
-                    skip_existing,
-                    retry_tries,
-                    retry_delay,
-                    retry_backoff,
-                    ee_module,
-                ):
-                    idx for idx, tile in enumerate(tiles, start=1)
-            }
-            for future in futures.as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                path = future.result()
-                if path:
-                    results[idx] = path
+    def _download_tile_at(idx: int) -> Optional[str]:
+        return _download_single_tile(
+            idx=idx,
+            total_tiles=len(tiles),
+            tile=tiles[idx - 1],
+            geotiff_dir=geotiff_dir,
+            start_date=start_date,
+            end_date=end_date,
+            scale=scale,
+            water_threshold=water_threshold,
+            land_mask_asset=land_mask_asset,
+            skip_existing=skip_existing,
+            retry_tries=retry_tries,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
+            ee_module=ee_module,
+        )
 
-    return [results[idx] for idx in sorted(results)]
-
-
-def _normalize_s2_dcid(place_id: str) -> str:
-    """Ensures S2 cell IDs carry the dcid: prefix matching prod flood-svobs.tmcf."""
-    cleaned = place_id.strip()
-    if cleaned.startswith('s2CellId/'):
-        return f'dcid:{cleaned}'
-    return cleaned
+    tile_paths = _map_concurrent(
+        _download_tile_at,
+        range(1,
+              len(tiles) + 1),
+        max_workers,
+    )
+    return [path for path in tile_paths if path]
 
 
 def _get_dc_client():
     """Returns a reusable per-thread DataCommonsClient for KG lookups."""
-    import dc_api_wrapper  # pylint: disable=import-outside-toplevel
-
-    client = getattr(_THREAD_LOCAL, 'dc_client', None)
-    if client is None:
-        client = dc_api_wrapper.get_datacommons_client()
-        _THREAD_LOCAL.dc_client = client
-    return client
-
-
-def _load_known_kg_s2_cells(cache_dir: str) -> Set[str]:
-    """Loads cached external-KG S2 cell DCIDs from cache_dir if present."""
-    if not cache_dir:
-        return set()
-    cache_path = os.path.join(cache_dir, _KG_CACHE_FILENAME)
-    if not os.path.isfile(cache_path):
-        return set()
-    known: Set[str] = set()
-    with open(cache_path, 'r', encoding='utf-8') as fh:
-        for line in fh:
-            dcid = _normalize_s2_dcid(line)
-            if dcid:
-                known.add(dcid)
-    return known
-
-
-def _save_known_kg_s2_cells(cache_dir: str, known_dcids: Set[str]) -> None:
-    """Persists external-KG S2 cell DCIDs atomically to cache_dir."""
-    if not cache_dir:
-        return
-    os.makedirs(cache_dir, exist_ok=True)
-    cache_path = os.path.join(cache_dir, _KG_CACHE_FILENAME)
-    tmp_path = f'{cache_path}.tmp.{os.getpid()}'
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as fh:
-            for dcid in sorted(known_dcids):
-                fh.write(f'{dcid}\n')
-        os.replace(tmp_path, cache_path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-
-
-def _query_kg_existing_s2_batch(
-    batch_bare_dcids: List[str],
-    retry_tries: int = 4,
-    retry_delay: int = 2,
-    retry_backoff: int = 2,
-) -> Set[str]:
-    """Returns normalized DCIDs in batch already defined in external KG provenances."""
-    current_delay = retry_delay
-    last_error = None
-    for attempt in range(1, retry_tries + 1):
-        try:
-            client = _get_dc_client()
-            resp = client.node.fetch(
-                node_dcids=batch_bare_dcids,
-                expression='->typeOf',
-                all_pages=True,
-            )
-            data = resp.to_dict().get('data', {})
-            existing: Set[str] = set()
-            for bare_dcid in batch_bare_dcids:
-                nodes = (data.get(bare_dcid,
-                                  {}).get('arcs', {}).get('typeOf',
-                                                          {}).get('nodes', []))
-                if any(
-                        node.get('provenanceId') != _PROVENANCE_DCID
-                        for node in nodes):
-                    existing.add(_normalize_s2_dcid(bare_dcid))
-            return existing
-        except Exception as exc:  # pylint: disable=broad-except
-            last_error = exc
-            logging.warning(
-                'KG existence lookup batch (%d dcids) attempt %d/%d failed: %s',
-                len(batch_bare_dcids),
-                attempt,
-                retry_tries,
-                exc,
-            )
-            if attempt < retry_tries:
-                time.sleep(current_delay)
-                current_delay *= retry_backoff
-    raise RuntimeError(
-        f'Failed KG existence lookup after {retry_tries} attempts: {last_error}'
-    ) from last_error
+    return s2_consolidation._get_dc_client()
 
 
 def _filter_missing_kg_s2_dcids(
@@ -743,91 +613,13 @@ def _filter_missing_kg_s2_dcids(
     max_workers: int = _DEFAULT_KG_CHECK_WORKERS,
 ) -> List[str]:
     """Filters out S2 cells already present in other Data Commons KG provenances."""
-    unique_dcids = sorted({_normalize_s2_dcid(d) for d in s2_cell_dcids if d})
-    if not unique_dcids:
-        return []
-
-    known_existing = _load_known_kg_s2_cells(cache_dir)
-    cached_hits = sum(1 for d in unique_dcids if d in known_existing)
-    to_query = [
-        d.removeprefix('dcid:') for d in unique_dcids if d not in known_existing
-    ]
-
-    newly_existing: Set[str] = set()
-    if to_query:
-        size = max(1, batch_size)
-        batches = [to_query[i:i + size] for i in range(0, len(to_query), size)]
-        workers = max(1, min(max_workers, len(batches)))
-        if workers == 1:
-            for batch in batches:
-                newly_existing.update(_query_kg_existing_s2_batch(batch))
-        else:
-            with futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                futs = [
-                    executor.submit(_query_kg_existing_s2_batch, batch)
-                    for batch in batches
-                ]
-                for fut in futures.as_completed(futs):
-                    newly_existing.update(fut.result())
-
-    if newly_existing:
-        known_existing.update(newly_existing)
-        if cache_dir:
-            _save_known_kg_s2_cells(cache_dir, known_existing)
-
-    missing = [d for d in unique_dcids if d not in known_existing]
-    logging.info(
-        'Filtered S2 place nodes against KG: total=%d, existing_in_kg=%d '
-        '(cached=%d, queried_existing=%d), emitting_missing=%d',
-        len(unique_dcids),
-        len(unique_dcids) - len(missing),
-        cached_hits,
-        len(newly_existing),
-        len(missing),
+    return s2_consolidation._filter_missing_kg_s2_dcids(
+        s2_cell_dcids,
+        cache_dir=cache_dir,
+        batch_size=batch_size,
+        max_workers=max_workers,
+        get_dc_client=_get_dc_client,
     )
-    return missing
-
-
-def _write_s2_places_mcf(
-    s2_cell_dcids: List[str],
-    output_mcf: str,
-) -> int:
-    """Writes S2 cell place nodes with Level-10 containedInPlace atomically."""
-    import s2sphere  # pylint: disable=import-outside-toplevel
-
-    unique_dcids = sorted({_normalize_s2_dcid(d) for d in s2_cell_dcids if d})
-    out_dir = os.path.dirname(output_mcf)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    tmp_path = f'{output_mcf}.tmp.{os.getpid()}'
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as fh:
-            for dcid in unique_dcids:
-                token = dcid.removeprefix('dcid:').removeprefix('s2CellId/')
-                try:
-                    cell_id = s2sphere.CellId(int(token, 16))
-                except ValueError as exc:
-                    raise ValueError(f'Invalid S2 cell DCID: {dcid!r}') from exc
-                if not cell_id.is_valid():
-                    raise ValueError(f'Invalid S2 cell DCID: {dcid!r}')
-                level = cell_id.level()
-                cell_hex = f'{cell_id.id():#018x}'
-                lines = [
-                    f'Node: dcid:s2CellId/{cell_hex}',
-                    f'typeOf: dcid:S2CellLevel{level}',
-                ]
-                if level > 10:
-                    parent_hex = f'{cell_id.parent(10).id():#018x}'
-                    lines.append(
-                        f'containedInPlace: dcid:s2CellId/{parent_hex}')
-                lines.append(f'name: "Level {level} S2 Cell {cell_hex}"')
-                fh.write('\n'.join(lines) + '\n\n')
-        os.replace(tmp_path, output_mcf)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-    return len(unique_dcids)
 
 
 def _consolidate_s2_svobs_csvs(
@@ -839,87 +631,17 @@ def _consolidate_s2_svobs_csvs(
     kg_check_batch_size: int = _DEFAULT_KG_CHECK_BATCH_SIZE,
     kg_check_workers: int = _DEFAULT_KG_CHECK_WORKERS,
 ) -> int:
-    """Merges monthly S2 Level-13 raster CSVs and annual SVObs CSVs deterministically.
-
-    Accepts either raw raster_to_csv.py CSVs (`s2CellId`, `date`, `area`) or
-    already-consolidated annual SVObs CSVs (`observationAbout`, `observationDate`,
-    `observationPeriod`, `area`). Logs a warning on identical duplicates and
-    raises ValueError on conflicting duplicates. When `places_mcf` is provided,
-    also writes `S2CellLevel13` place nodes for all unique observed S2 cells.
-    """
-    out_dir = os.path.dirname(output_csv)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    seen_rows: Dict[Tuple[str, str, str], str] = {}
-    rows_out: List[List[str]] = []
-    duplicate_count = 0
-
-    for csv_file in sorted(csv_files):
-        if not _csv_has_data_rows(csv_file):
-            continue
-        with open(csv_file, 'r', encoding='utf-8', newline='') as fh:
-            reader = csv.DictReader(fh)
-            for row in reader:
-                place = _normalize_s2_dcid(
-                    row.get('observationAbout') or row.get('s2CellId') or '')
-                obs_date = (row.get('observationDate') or row.get('date') or
-                            '').strip()
-                obs_period = (row.get('observationPeriod') or 'P1M').strip()
-                area = (row.get('area') or '').strip()
-                if not place or not obs_date or not area:
-                    continue
-                key = (place, obs_date, obs_period)
-                if key in seen_rows:
-                    if seen_rows[key] != area:
-                        logging.error(
-                            'Conflicting duplicate S2 SVObs key %s in %s: '
-                            'existing=%s vs new=%s',
-                            key,
-                            csv_file,
-                            seen_rows[key],
-                            area,
-                        )
-                        raise ValueError(
-                            f'Conflicting duplicate S2 SVObs for key {key}: '
-                            f'{seen_rows[key]} vs {area}')
-                    duplicate_count += 1
-                    continue
-                seen_rows[key] = area
-                rows_out.append([place, obs_date, obs_period, area])
-
-    if duplicate_count:
-        logging.warning(
-            'Skipped %d identical duplicate S2 SVObs row(s) while consolidating %s',
-            duplicate_count,
-            output_csv,
-        )
-
-    rows_out.sort(key=lambda r: (r[1], r[0], r[2]))
-    tmp_path = f'{output_csv}.tmp.{os.getpid()}'
-    try:
-        with open(tmp_path, 'w', encoding='utf-8', newline='') as fh:
-            writer = csv.writer(fh)
-            writer.writerow(_S2_SVOBS_HEADER)
-            writer.writerows(rows_out)
-        os.replace(tmp_path, output_csv)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-
-    if places_mcf and rows_out:
-        place_dcids = [k[0] for k in seen_rows]
-        if filter_existing_kg_places:
-            place_dcids = _filter_missing_kg_s2_dcids(
-                place_dcids,
-                cache_dir=cache_dir,
-                batch_size=kg_check_batch_size,
-                max_workers=kg_check_workers,
-            )
-        place_count = _write_s2_places_mcf(place_dcids, places_mcf)
-        logging.info('Wrote %d unique S2 place nodes to %s', place_count,
-                     places_mcf)
-    return len(rows_out)
+    """Merges monthly S2 Level-13 raster CSVs and annual SVObs CSVs deterministically."""
+    return s2_consolidation._consolidate_s2_svobs_csvs(
+        csv_files,
+        output_csv,
+        places_mcf=places_mcf,
+        filter_existing_kg_places=filter_existing_kg_places,
+        cache_dir=cache_dir,
+        kg_check_batch_size=kg_check_batch_size,
+        kg_check_workers=kg_check_workers,
+        get_dc_client=_get_dc_client,
+    )
 
 
 def convert_geotiffs_to_raster_csv(
@@ -969,17 +691,8 @@ def convert_geotiffs_to_raster_csv(
 
 def _copy_file_atomic(src_path: str, dst_path: str) -> None:
     """Copies src_path to dst_path atomically via a temp file in dst_path's dir."""
-    dst_dir = os.path.dirname(dst_path)
-    if dst_dir:
-        os.makedirs(dst_dir, exist_ok=True)
-    tmp_path = f'{dst_path}.tmp.{os.getpid()}'
-    try:
+    with _atomic_write_path(dst_path) as tmp_path:
         shutil.copyfile(src_path, tmp_path)
-        os.replace(tmp_path, dst_path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
 
 
 def _try_download_gcs_object(gcs_uri: str, local_path: str) -> bool:
@@ -1001,24 +714,21 @@ def _try_download_gcs_object(gcs_uri: str, local_path: str) -> bool:
         client = storage.Client()
         blob = client.bucket(bucket_name).blob(blob_name)
         blob.download_to_filename(tmp_path)
-        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        if not _is_nonempty_file(tmp_path):
             return False
         os.replace(tmp_path, local_path)
         return True
     except gcp_exceptions.NotFound:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
         logging.info('Legacy GCS raster CSV not found: %s', gcs_uri)
         return False
     except Exception as exc:  # pylint: disable=broad-except
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
         logging.warning(
             'Could not download legacy GCS raster CSV %s (%s); will download '
             'from Earth Engine.', gcs_uri, exc)
         return False
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 def _resolve_effective_cache_dir(explicit_cache_dir: str) -> str:
@@ -1153,8 +863,7 @@ def _persist_annual_s2_svobs(
 
 def _extract_months_from_csv(csv_path: str) -> Set[str]:
     """Returns the set of YYYY-MM observation months present in csv_path."""
-    if not csv_path or not os.path.exists(csv_path) or os.path.getsize(
-            csv_path) == 0:
+    if not _is_nonempty_file(csv_path):
         return set()
     months: Set[str] = set()
     with open(csv_path, 'r', encoding='utf-8', newline='') as fh:
@@ -1193,32 +902,28 @@ def _collect_prior_year_s2_svobs_csvs(
     carried: List[str] = []
     covered_months: Set[str] = set()
     cache_annual_dir = os.path.join(cache_dir, 'annual_svobs')
-    if os.path.isdir(cache_annual_dir):
-        for path in sorted(
-                glob.glob(os.path.join(cache_annual_dir, 'dw_flood_s2_*.csv'))):
-            basename = os.path.basename(path)
-            year = basename.removeprefix('dw_flood_s2_').removesuffix('.csv')
-            if year and year not in active_set:
-                months = _extract_months_from_csv(path)
-                if months:
-                    carried.append(path)
-                    covered_months.update(months)
+    for path in sorted(
+            glob.glob(os.path.join(cache_annual_dir, 'dw_flood_s2_*.csv'))):
+        basename = os.path.basename(path)
+        year = basename.removeprefix('dw_flood_s2_').removesuffix('.csv')
+        if year and year not in active_set:
+            months = _extract_months_from_csv(path)
+            if months:
+                carried.append(path)
+                covered_months.update(months)
 
     # Include any prior-year cached monthly raster CSV whose month is not
     # already covered by annual_svobs (handles both missing annual_svobs and
     # partial annual snapshots such as a failed January rollover).
     cache_raster_dir = os.path.join(cache_dir, 'raster_csv')
-    if os.path.isdir(cache_raster_dir):
-        for path in sorted(
-                glob.glob(os.path.join(cache_raster_dir,
-                                       'dw_flood_????-??.csv'))):
-            basename = os.path.basename(path)
-            obs_month = basename.removeprefix('dw_flood_').removesuffix('.csv')
-            year = obs_month[:4]
-            if (year.isdigit() and year not in active_set and
-                    obs_month not in covered_months and
-                    _csv_has_data_rows(path)):
-                carried.append(path)
+    for path in sorted(
+            glob.glob(os.path.join(cache_raster_dir, 'dw_flood_????-??.csv'))):
+        basename = os.path.basename(path)
+        obs_month = basename.removeprefix('dw_flood_').removesuffix('.csv')
+        year = obs_month[:4]
+        if (year.isdigit() and year not in active_set and
+                obs_month not in covered_months and _csv_has_data_rows(path)):
+            carried.append(path)
     return carried
 
 
@@ -1228,13 +933,13 @@ def main(_):
     start_date = _FLAGS.start_date or start_default
     end_date = _FLAGS.end_date or end_default
     output_dir = os.path.abspath(_FLAGS.output_dir)
-    consolidated_path = (os.path.abspath(_FLAGS.consolidated_csv)
-                         if os.path.isabs(_FLAGS.consolidated_csv) else
-                         os.path.join(output_dir, _FLAGS.consolidated_csv))
+    consolidated_path = os.path.abspath(
+        os.path.join(output_dir, _FLAGS.consolidated_csv))
     places_mcf = os.path.abspath(_FLAGS.places_mcf) if _FLAGS.places_mcf else ''
     cache_dir = _resolve_effective_cache_dir(_FLAGS.cache_dir)
     use_global_cache = _FLAGS.use_gcs_cache and _is_default_global_bounds(
         _FLAGS.bounds)
+    effective_cache_dir = cache_dir if use_global_cache else ''
 
     month_ranges = iter_month_ranges(start_date, end_date)
     os.makedirs(output_dir, exist_ok=True)
@@ -1295,14 +1000,12 @@ def main(_):
             is_ytd_for_year = any(
                 os.path.basename(p) == f'dw_flood_{year}-01.csv'
                 for p in csv_list)
-            if (use_global_cache and cache_dir and is_default_ytd and
-                    is_ytd_for_year):
-                _persist_annual_s2_svobs(year, csv_list, cache_dir)
+            if effective_cache_dir and is_default_ytd and is_ytd_for_year:
+                _persist_annual_s2_svobs(year, csv_list, effective_cache_dir)
 
-        if (_FLAGS.carry_forward_prior_years and use_global_cache and
-                cache_dir):
+        if _FLAGS.carry_forward_prior_years and effective_cache_dir:
             prior_csvs = _collect_prior_year_s2_svobs_csvs(
-                cache_dir, active_years)
+                effective_cache_dir, active_years)
             if prior_csvs:
                 logging.info('Carrying forward %d cached prior-year CSV(s): %s',
                              len(prior_csvs), prior_csvs)
@@ -1313,7 +1016,7 @@ def main(_):
             consolidated_path,
             places_mcf=places_mcf,
             filter_existing_kg_places=_FLAGS.filter_existing_kg_places,
-            cache_dir=cache_dir if use_global_cache else '',
+            cache_dir=effective_cache_dir,
             kg_check_batch_size=_FLAGS.kg_check_batch_size,
             kg_check_workers=_FLAGS.kg_check_workers,
         )
