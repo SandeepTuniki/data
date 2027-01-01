@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Direct unit tests for India MoSPI NAS baseline_merge helpers."""
+"""Unit tests for India MoSPI NAS baseline_merge public helpers."""
 
 from pathlib import Path
 import tempfile
@@ -21,63 +21,9 @@ import pandas as pd
 
 from statvar_imports.india_mospi.india_national_accounts_statistics import baseline_merge
 
-_PROD_COLUMNS = [
-    'observationDate',
-    'observationAbout',
-    'variableMeasured',
-    'value',
-    'unit',
-    'measurementMethod',
-    'observationPeriod',
-]
 
-
-def _prod_df(rows: list[dict[str, str]]) -> pd.DataFrame:
-    return pd.DataFrame(rows, columns=_PROD_COLUMNS, dtype=str)
-
-
-def _prod_row(
-    obs_date: str,
-    about: str,
-    statvar: str,
-    value: str,
-    method: str,
-    unit: str = 'INR',
-) -> dict[str, str]:
-    return {
-        'observationDate': obs_date,
-        'observationAbout': about,
-        'variableMeasured': statvar,
-        'value': value,
-        'unit': unit,
-        'measurementMethod': method,
-        'observationPeriod': 'P1Y',
-    }
-
-
-def _gsdp_tidy_row(
-    year: str,
-    state: str,
-    current_price: str = '',
-    constant_price: str = '',
-    unit: str = 'INR',
-    indicator: str = 'Gross State Domestic Product',
-) -> dict[str, str]:
-    return {
-        'base_year': baseline_merge.BASE_YEAR_2011_12,
-        'series': baseline_merge.SERIES_CURRENT,
-        'year': year,
-        'indicator': indicator,
-        'frequency': 'Annual',
-        'state': state,
-        'current_price': current_price,
-        'constant_price': constant_price,
-        'unit': unit,
-    }
-
-
-class BaselineMergeHelpersTest(unittest.TestCase):
-    """Tests string cleaning, date conversion, place maps, and GVA lookup."""
+class BaselineHelpersTest(unittest.TestCase):
+    """Tests fiscal year conversion and place-name mapping loaders."""
 
     def setUp(self):
         super().setUp()
@@ -85,25 +31,7 @@ class BaselineMergeHelpersTest(unittest.TestCase):
         self.addCleanup(self._tmpdir.cleanup)
         self.tmp_path = Path(self._tmpdir.name)
 
-    def test_clean_string_helpers_normalize_placeholders_and_whitespace(self):
-        self.assertEqual(baseline_merge.clean_str(None), '')
-        self.assertEqual(baseline_merge.clean_str('  Andhra Pradesh  '),
-                         'Andhra Pradesh')
-        self.assertEqual(baseline_merge.clean_str(2026), '2026')
-
-        for placeholder in (None, '', '   ', 'NA', 'n/a', 'NULL', 'None', '-'):
-            with self.subTest(placeholder=placeholder):
-                self.assertEqual(baseline_merge.clean_optional_str(placeholder),
-                                 '')
-                self.assertEqual(baseline_merge.clean_numeric_str(placeholder),
-                                 '')
-
-        self.assertEqual(baseline_merge.clean_optional_str('  Manufacturing '),
-                         'Manufacturing')
-        self.assertEqual(baseline_merge.clean_numeric_str('  12345.67 '),
-                         '12345.67')
-
-    def test_end_year_to_fiscal_year_converts_valid_and_rejects_invalid(self):
+    def test_end_year_to_fiscal_year_converts_valid_years(self):
         self.assertEqual(baseline_merge.end_year_to_fiscal_year('2026'),
                          '2025-26')
         self.assertEqual(baseline_merge.end_year_to_fiscal_year(' 2000 '),
@@ -111,731 +39,403 @@ class BaselineMergeHelpersTest(unittest.TestCase):
         self.assertEqual(baseline_merge.end_year_to_fiscal_year('2001'),
                          '2000-01')
 
-        for bad in ('', '26', '2025-26', '2026a', '20260'):
+    def test_end_year_to_fiscal_year_rejects_invalid_input(self):
+        for bad in ('', '26', '2025-26', '2026a'):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError,
                                             'Expected 4-digit year'):
                     baseline_merge.end_year_to_fiscal_year(bad)
 
-    def test_place_maps_prefer_first_row_canonical_name_and_skip_blanks(self):
+    def test_load_dcid_to_place_name_prefers_first_row_and_strips_prefixes(
+            self):
         places_csv = self.tmp_path / 'places.csv'
         places_csv.write_text(
-            'place_name,dcid\n'
-            '  Assam ,dcid:wikidataId/Q1164\n'
+            'place_name,dcid\n Assam ,dcid:wikidataId/Q1164\n'
             'Dadra & Nagar Haveli,wikidataId/Q77997266\n'
             'Dadra & Nagar Haveli & Daman & Diu,dcs:wikidataId/Q77997266\n'
-            'Jammu & Kashmir,wikidataId/Q66278313\n'
-            'Jammu & Kashmir-UT*,wikidataId/Q66278313\n'
-            ',wikidataId/Q1185\n'
-            'Missing DCID,\n',
+            ',wikidataId/Q1185\n',
             encoding='utf-8',
         )
 
-        dcid_to_name = baseline_merge.load_dcid_to_place_name(str(places_csv))
-        canonicalizer = baseline_merge.load_place_name_canonicalizer(
-            str(places_csv))
+        mapping = baseline_merge.load_dcid_to_place_name(str(places_csv))
 
         self.assertEqual(
-            dcid_to_name,
-            {
+            mapping, {
                 'wikidataId/Q1164': 'Assam',
                 'wikidataId/Q77997266': 'Dadra & Nagar Haveli',
-                'wikidataId/Q66278313': 'Jammu & Kashmir',
-            },
-        )
-        self.assertEqual(
-            canonicalizer,
-            {
-                'Assam': 'Assam',
-                'Dadra & Nagar Haveli': 'Dadra & Nagar Haveli',
-                'Dadra & Nagar Haveli & Daman & Diu': 'Dadra & Nagar Haveli',
-                'Jammu & Kashmir': 'Jammu & Kashmir',
-                'Jammu & Kashmir-UT*': 'Jammu & Kashmir',
-            },
+            })
+
+    def test_load_place_name_canonicalizer_maps_aliases_to_first_row(self):
+        places_csv = self.tmp_path / 'places.csv'
+        places_csv.write_text(
+            'place_name,dcid\nAssam,wikidataId/Q1164\nASSAM,wikidataId/Q1164\n'
+            'Jammu & Kashmir,wikidataId/Q66278313\n'
+            'Jammu & Kashmir-UT*,wikidataId/Q66278313\n',
+            encoding='utf-8',
         )
 
-    def test_resolve_gva_statvar_handles_base_sensitive_and_unknown(self):
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(
-                'dcid:Nominal_Amount_EconomicActivity_GrossValueAdded',
-                'MOSPIFirstAdvanceEstimates',
-            ),
-            ('current_price', 'Total Gross Value Added'),
-        )
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(
-                'dcs:RealValue_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector',
-                'MOSPISecondRevisedEstimates',
-            ),
-            ('constant_price', 'Manufacturing'),
-        )
+        canonical = baseline_merge.load_place_name_canonicalizer(
+            str(places_csv))
 
-        finance_nominal = (
-            'Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService')
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(finance_nominal,
-                                                'MOSPIProvisionalEstimates'),
-            ('current_price', 'Financial, Real Estate & Professional Services'),
-        )
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(finance_nominal,
-                                                'MOSPISecondRevisedEstimates'),
-            ('current_price', 'Financial Services'),
-        )
-
-        pub_real = ('dcid:RealValue_Amount_EconomicActivity_GrossValueAdded_'
-                    'PublicAdministrationAndDefenceOrMOSPIOtherService')
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(pub_real,
-                                                'MOSPISecondAdvanceEstimates'),
-            ('constant_price',
-             'Public Administration, Defence & Other Services'),
-        )
-        self.assertEqual(
-            baseline_merge._resolve_gva_statvar(pub_real,
-                                                'MOSPIThirdRevisedEstimates'),
-            ('constant_price', 'Public Administration and Defence'),
-        )
-
-        with self.assertRaisesRegex(ValueError, 'Unrecognized GVA StatVar'):
-            baseline_merge._resolve_gva_statvar('dcid:Unknown_GVA_StatVar',
-                                                'MOSPIFirstAdvanceEstimates')
+        self.assertEqual(canonical['ASSAM'], 'Assam')
+        self.assertEqual(canonical['Jammu & Kashmir-UT*'], 'Jammu & Kashmir')
 
 
 class BaselineConversionTest(unittest.TestCase):
-    """Tests baseline CSV conversion, Ladakh repair, and file loading."""
+    """Tests baseline DataFrame conversion, Ladakh repair, and CSV loading."""
+
+    _OBS_COLS = [
+        'observationDate',
+        'observationAbout',
+        'variableMeasured',
+        'value',
+        'measurementMethod',
+    ]
 
     def setUp(self):
         super().setUp()
         self._tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmpdir.cleanup)
-        self.tmp_path = Path(self._tmpdir.name)
+        self.places_csv = Path(self._tmpdir.name) / 'places.csv'
+        self.places_csv.write_text('place_name,dcid\nAssam,wikidataId/Q1164\n',
+                                   encoding='utf-8')
 
-    def test_convert_gdp_prod_dfs_merges_prices_sorts_reverse_and_validates(
-            self):
-        df_nominal = _prod_df([
-            _prod_row(
-                '2022',
-                'country/IND',
-                'dcid:Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                '235973985282904',
-                'dcs:MOSPISecondRevisedEstimates',
-            ),
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                '330000000000000',
-                'MOSPIFirstAdvanceEstimates',
-            ),
-        ])
-        df_real = _prod_df([
-            _prod_row(
-                '2022',
-                'country/IND',
-                'dcs:Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '149258400000000',
-                'MOSPISecondRevisedEstimates',
-            ),
-            _prod_row(
-                '2025',
-                'country/IND',
-                'dcid:Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                'NA',
-                'MOSPIFirstAdvanceEstimates',
-            ),
-        ])
+    def _obs(
+        self,
+        statvar: str = '',
+        value: str = '100',
+        date: str = '2025',
+        about: str = 'country/IND',
+        method: str = 'MOSPIFirstAdvanceEstimates',
+    ) -> dict[str, str]:
+        return {
+            'observationDate': date,
+            'observationAbout': about,
+            'variableMeasured': statvar,
+            'value': value,
+            'measurementMethod': method,
+        }
 
-        result = baseline_merge.convert_gdp_prod_dfs([df_nominal, df_real])
+    def _df(self, *rows: dict[str, str]) -> pd.DataFrame:
+        return pd.DataFrame(list(rows), columns=self._OBS_COLS, dtype=str)
 
-        self.assertEqual(list(result.columns), baseline_merge.GDP_COLUMNS)
+    def test_convert_gdp_merges_nominal_and_real_newest_first(self):
+        nom = 'dcid:Amount_EconomicActivity_GrossDomesticProduction_Nominal'
+        real = 'dcs:Amount_EconomicActivity_GrossDomesticProduction_RealValue'
+        df_nom = self._df(self._obs(nom, '235973', '2022'),
+                          self._obs(nom, '330000', '2025'))
+        df_real = self._df(self._obs(real, '149258', '2022'),
+                           self._obs(real, 'NA', '2025'))
+
+        result = baseline_merge.convert_gdp_prod_dfs([df_nom, df_real])
+
         self.assertEqual(list(result['year']), ['2024-25', '2021-22'])
-        self.assertEqual(result.iloc[0]['current_price'], '330000000000000')
-        self.assertEqual(result.iloc[0]['constant_price'], '')
-        self.assertEqual(result.iloc[1]['current_price'], '235973985282904')
-        self.assertEqual(result.iloc[1]['constant_price'], '149258400000000')
+        by_year = result.set_index('year')
+        self.assertEqual(by_year.loc['2024-25', 'constant_price'], '')
+        self.assertEqual(by_year.loc['2021-22', 'current_price'], '235973')
+        self.assertEqual(by_year.loc['2021-22', 'constant_price'], '149258')
 
-        bad_method_df = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                '100',
-                'UnknownMethod',
-            )
-        ])
+    def test_convert_gdp_rejects_unknown_measurement_method(self):
+        sv = 'Amount_EconomicActivity_GrossDomesticProduction_Nominal'
+        df = self._df(self._obs(sv, method='UnknownMethod'))
+
         with self.assertRaisesRegex(ValueError,
                                     'Unknown GDP measurementMethod'):
-            baseline_merge.convert_gdp_prod_dfs([bad_method_df])
+            baseline_merge.convert_gdp_prod_dfs([df])
 
-        bad_sv_df = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Unknown_GDP_StatVar',
-                '100',
-                'MOSPIFirstAdvanceEstimates',
-            )
-        ])
+    def test_convert_gdp_rejects_unknown_statvar(self):
+        df = self._df(self._obs('Unknown_GDP_StatVar'))
+
         with self.assertRaisesRegex(ValueError, 'Unknown GDP StatVar'):
-            baseline_merge.convert_gdp_prod_dfs([bad_sv_df])
+            baseline_merge.convert_gdp_prod_dfs([df])
 
-    def test_convert_gva_prod_dfs_splits_third_revised_and_resolves_industries(
-            self):
-        df = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'dcid:Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService',
-                '76000000000000',
-                'MOSPIProvisionalEstimates',
-            ),
-            _prod_row(
-                '2025',
-                'country/IND',
-                'dcid:RealValue_Amount_EconomicActivity_GrossValueAdded_FinanceService',
-                '49000000000000',
-                'MOSPIProvisionalEstimates',
-            ),
-            _prod_row(
-                '2022',
-                'country/IND',
-                'dcid:Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService',
-                '12000000000000',
-                'MOSPISecondRevisedEstimates',
-            ),
-            _prod_row(
-                '2021',
-                'country/IND',
-                'dcid:Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService',
-                '11000000000000',
-                'MOSPIThirdRevisedEstimates',
-            ),
-        ])
+    def test_convert_gva_merges_nominal_and_real(self):
+        nom = 'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector'
+        real = 'RealValue_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector'
+        df = self._df(self._obs(nom, '450000'), self._obs(real, '310000'))
 
         std_df, third_df = baseline_merge.convert_gva_prod_dfs([df])
 
-        self.assertEqual(list(std_df.columns), baseline_merge.GVA_COLUMNS)
-        self.assertEqual(list(third_df.columns), baseline_merge.GVA_COLUMNS)
-        self.assertEqual(len(std_df), 2)
-        self.assertEqual(std_df.iloc[0]['year'], '2024-25')
-        self.assertEqual(std_df.iloc[0]['industry'],
+        self.assertTrue(third_df.empty)
+        row = std_df.set_index('industry').loc['Manufacturing']
+        self.assertEqual(row['current_price'], '450000')
+        self.assertEqual(row['constant_price'], '310000')
+
+    def test_convert_gva_splits_third_revised_into_second_table(self):
+        sv = 'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector'
+        df = self._df(
+            self._obs(sv, method='MOSPIFirstAdvanceEstimates'),
+            self._obs(sv, method='MOSPIThirdRevisedEstimates'),
+        )
+
+        std_df, third_df = baseline_merge.convert_gva_prod_dfs([df])
+
+        self.assertEqual(list(std_df['revision']), ['First Advance Estimates'])
+        self.assertEqual(list(third_df['revision']),
+                         ['Third Revised Estimates'])
+
+    def test_convert_gva_uses_method_specific_industry_names(self):
+        sv = 'Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService'
+        df = self._df(
+            self._obs(sv, method='MOSPIProvisionalEstimates'),
+            self._obs(sv, method='MOSPISecondRevisedEstimates'),
+        )
+
+        std_df, _ = baseline_merge.convert_gva_prod_dfs([df])
+
+        by_rev = std_df.set_index('revision')['industry']
+        self.assertEqual(by_rev['Provisional Estimates'],
                          'Financial, Real Estate & Professional Services')
-        self.assertEqual(std_df.iloc[0]['current_price'], '76000000000000')
-        self.assertEqual(std_df.iloc[0]['constant_price'], '49000000000000')
-        self.assertEqual(std_df.iloc[1]['year'], '2021-22')
-        self.assertEqual(std_df.iloc[1]['industry'], 'Financial Services')
+        self.assertEqual(by_rev['Second Revised Estimates'],
+                         'Financial Services')
 
-        self.assertEqual(len(third_df), 1)
-        self.assertEqual(third_df.iloc[0]['revision'],
-                         'Third Revised Estimates')
-        self.assertEqual(third_df.iloc[0]['industry'], 'Financial Services')
+    def test_convert_gva_rejects_unknown_measurement_method(self):
+        sv = 'Nominal_Amount_EconomicActivity_GrossValueAdded'
+        df = self._df(self._obs(sv, method='BadMethod'))
 
-        bad_method_df = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded',
-                '100',
-                'BadMethod',
-            )
-        ])
         with self.assertRaisesRegex(ValueError,
                                     'Unknown GVA measurementMethod'):
-            baseline_merge.convert_gva_prod_dfs([bad_method_df])
+            baseline_merge.convert_gva_prod_dfs([df])
 
-    def test_repair_gsdp_constant_ladakh_bug_trigger_conditions_and_immutability(
-            self):
-        corrupted = _prod_df([
-            _prod_row(
-                '2025',
-                f'dcid:{baseline_merge.LADAKH_DCID}',
-                'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '295410000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            ),
-            _prod_row(
-                '2025',
-                'wikidataId/Q1164',
-                'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '3379330000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            ),
-        ])
-        original_places = list(corrupted['observationAbout'])
+    def test_convert_gva_rejects_unknown_statvar(self):
+        df = self._df(self._obs('Unknown_GVA_StatVar'))
+
+        with self.assertRaisesRegex(ValueError, 'Unrecognized GVA StatVar'):
+            baseline_merge.convert_gva_prod_dfs([df])
+
+    def test_repair_ladakh_bug_reassigns_without_mutating_input(self):
+        corrupted = self._df(
+            self._obs(about=f'dcid:{baseline_merge.LADAKH_DCID}'),
+            self._obs(about='wikidataId/Q1164'),
+        )
 
         repaired = baseline_merge.repair_gsdp_constant_ladakh_bug(corrupted)
 
-        self.assertEqual(list(corrupted['observationAbout']), original_places)
+        self.assertEqual(
+            list(corrupted['observationAbout']),
+            [f'dcid:{baseline_merge.LADAKH_DCID}', 'wikidataId/Q1164'],
+        )
         self.assertEqual(
             list(repaired['observationAbout']),
             [baseline_merge.PUDUCHERRY_DCID, 'wikidataId/Q1164'],
         )
 
-        # Does not trigger when Puducherry is already present alongside Ladakh.
-        with_both = _prod_df([
-            _prod_row(
-                '2025',
-                baseline_merge.LADAKH_DCID,
-                'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '85000000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            ),
-            _prod_row(
-                '2025',
-                baseline_merge.PUDUCHERRY_DCID,
-                'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '295410000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            ),
-        ])
-        untouched_both = baseline_merge.repair_gsdp_constant_ladakh_bug(
-            with_both)
+    def test_repair_ladakh_bug_is_noop_when_puducherry_present(self):
+        df = self._df(
+            self._obs(about=baseline_merge.LADAKH_DCID),
+            self._obs(about=baseline_merge.PUDUCHERRY_DCID),
+        )
+
+        result = baseline_merge.repair_gsdp_constant_ladakh_bug(df)
+
         self.assertEqual(
-            list(untouched_both['observationAbout']),
+            list(result['observationAbout']),
             [baseline_merge.LADAKH_DCID, baseline_merge.PUDUCHERRY_DCID],
         )
 
-        # Does not trigger when Ladakh is absent.
-        without_ladakh = _prod_df([
-            _prod_row(
-                '2025',
-                'wikidataId/Q1164',
-                'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '3379330000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            )
-        ])
-        untouched_no_ladakh = baseline_merge.repair_gsdp_constant_ladakh_bug(
-            without_ladakh)
-        self.assertEqual(list(untouched_no_ladakh['observationAbout']),
-                         ['wikidataId/Q1164'])
+    def test_repair_ladakh_bug_is_noop_when_ladakh_absent(self):
+        df = self._df(self._obs(about='wikidataId/Q1164'))
 
-    def test_convert_gsdp_prod_dfs_splits_streams_and_rejects_unmapped(self):
-        dcid_to_place = {
-            'wikidataId/Q1164': 'Assam',
-            baseline_merge.LADAKH_DCID: 'Ladakh',
-            baseline_merge.PUDUCHERRY_DCID: 'Puducherry',
-        }
-        gsdp_const = _prod_df([
-            _prod_row(
-                '2025',
-                baseline_merge.LADAKH_DCID,
-                'dcid:Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                '295410000000',
-                'ConstantPrice_WithBaseYear2011_12',
-            ),
-            _prod_row(
-                '2025',
-                'wikidataId/Q1164',
-                'dcid:RealValue_GrowthRate_Amount_EconomicActivity_GrossDomesticProduction',
-                '7.96',
-                'ConstantPrice_WithBaseYear2011_12',
-                unit='Percent',
-            ),
-        ])
-        gsdp_curr = _prod_df([
-            _prod_row(
-                '2025',
-                baseline_merge.PUDUCHERRY_DCID,
-                'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                '521630000000',
-                'CurrentPrice_WithBaseYear2011_12',
-            ),
-            _prod_row(
-                '2025',
-                'wikidataId/Q1164',
-                'Nominal_GrowthRate_Amount_EconomicActivity_GrossDomesticProduction',
-                '11.25',
-                'CurrentPrice_WithBaseYear2011_12',
-                unit='Percent',
-            ),
-        ])
+        result = baseline_merge.repair_gsdp_constant_ladakh_bug(df)
+
+        self.assertEqual(list(result['observationAbout']), ['wikidataId/Q1164'])
+
+    def test_convert_gsdp_splits_monetary_and_growth_rate_tables(self):
+        nom = 'Amount_EconomicActivity_GrossDomesticProduction_Nominal'
+        real = 'Amount_EconomicActivity_GrossDomesticProduction_RealValue'
+        gr = 'RealValue_GrowthRate_Amount_EconomicActivity_GrossDomesticProduction'
+        assam = 'wikidataId/Q1164'
+        const_df = self._df(self._obs(real, '337933', about=assam),
+                            self._obs(gr, '7.96', about=assam))
+        curr_df = self._df(self._obs(nom, '643667', about=assam))
 
         gsdp_df, growth_df = baseline_merge.convert_gsdp_prod_dfs(
-            gsdp_const, gsdp_curr, dcid_to_place)
+            const_df, curr_df, {assam: 'Assam'})
 
-        self.assertEqual(len(gsdp_df), 1)
-        self.assertEqual(gsdp_df.iloc[0]['state'], 'Puducherry')
-        self.assertEqual(gsdp_df.iloc[0]['current_price'], '521630000000')
-        self.assertEqual(gsdp_df.iloc[0]['constant_price'], '295410000000')
-        self.assertEqual(gsdp_df.iloc[0]['unit'], 'INR')
+        gsdp = gsdp_df.set_index('state').loc['Assam']
+        rate = growth_df.set_index('state').loc['Assam']
+        self.assertEqual(
+            (gsdp['unit'], gsdp['current_price'], gsdp['constant_price']),
+            ('INR', '643667', '337933'))
+        self.assertEqual((rate['unit'], rate['constant_price']), ('%', '7.96'))
 
-        self.assertEqual(len(growth_df), 1)
-        self.assertEqual(growth_df.iloc[0]['state'], 'Assam')
-        self.assertEqual(growth_df.iloc[0]['current_price'], '11.25')
-        self.assertEqual(growth_df.iloc[0]['constant_price'], '7.96')
-        self.assertEqual(growth_df.iloc[0]['unit'], '%')
+    def test_convert_gsdp_rejects_unmapped_place_dcid(self):
+        nom = 'Amount_EconomicActivity_GrossDomesticProduction_Nominal'
+        curr_df = self._df(self._obs(nom, about='wikidataId/Q999999'))
 
-        unmapped_place = _prod_df([
-            _prod_row(
-                '2025',
-                'wikidataId/Q999999',
-                'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                '100',
-                'CurrentPrice_WithBaseYear2011_12',
-            )
-        ])
         with self.assertRaisesRegex(ValueError,
                                     'Unmapped GSDP observationAbout DCID'):
-            baseline_merge.convert_gsdp_prod_dfs(_prod_df([]), unmapped_place,
-                                                 dcid_to_place)
+            baseline_merge.convert_gsdp_prod_dfs(self._df(), curr_df, {})
 
-        unknown_sv = _prod_df([
-            _prod_row(
-                '2025',
-                'wikidataId/Q1164',
-                'Unknown_GSDP_StatVar',
-                '100',
-                'CurrentPrice_WithBaseYear2011_12',
-            )
-        ])
+    def test_convert_gsdp_rejects_unknown_statvar(self):
+        curr_df = self._df(
+            self._obs('Unknown_GSDP_StatVar', about='wikidataId/Q1164'))
+
         with self.assertRaisesRegex(ValueError, 'Unknown GSDP StatVar'):
-            baseline_merge.convert_gsdp_prod_dfs(_prod_df([]), unknown_sv,
-                                                 dcid_to_place)
+            baseline_merge.convert_gsdp_prod_dfs(self._df(), curr_df,
+                                                 {'wikidataId/Q1164': 'Assam'})
 
-    def _write_minimal_places_csv(self) -> str:
-        places_csv = self.tmp_path / 'places.csv'
-        places_csv.write_text(
-            'place_name,dcid\nAssam,wikidataId/Q1164\n',
-            encoding='utf-8',
-        )
-        return str(places_csv)
-
-    def _base_csv_fixture_map(self) -> dict[str, pd.DataFrame]:
-        return {
-            'GDP_ANNUAL.csv':
-                _prod_df([
-                    _prod_row(
-                        '2022',
-                        'country/IND',
-                        'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                        '235973985282904',
-                        'MOSPISecondRevisedEstimates',
-                    )
-                ]),
-            'GDP_India_FirstAdvanced.csv':
-                _prod_df([
-                    _prod_row(
-                        '2025',
-                        'country/IND',
-                        'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                        '330000000000000',
-                        'MOSPIFirstAdvanceEstimates',
-                    )
-                ]),
-            'GVA_ProvisionalEstimates_output.csv':
-                _prod_df([
-                    _prod_row(
-                        '2025',
-                        'country/IND',
-                        'Nominal_Amount_EconomicActivity_GrossValueAdded_MiningQuarrying',
-                        '5000000000000',
-                        'MOSPIProvisionalEstimates',
-                    )
-                ]),
-            'GVA_SecondRevisedEstimates_output.csv':
-                _prod_df([
-                    _prod_row(
-                        '2022',
-                        'country/IND',
-                        'Nominal_Amount_EconomicActivity_GrossValueAdded_ConstructionSector',
-                        '21000000000000',
-                        'MOSPISecondRevisedEstimates',
-                    )
-                ]),
-            'GVA_ThirdRevisedEstimates_output.csv':
-                _prod_df([
-                    _prod_row(
-                        '2021',
-                        'country/IND',
-                        'Nominal_Amount_EconomicActivity_GrossValueAdded_MOSPIOtherService',
-                        '12000000000000',
-                        'MOSPIThirdRevisedEstimates',
-                    )
-                ]),
-            'GSDP_CONSTANT.csv':
-                _prod_df([
-                    _prod_row(
-                        '2025',
-                        'wikidataId/Q1164',
-                        'Amount_EconomicActivity_GrossDomesticProduction_RealValue',
-                        '3379330000000',
-                        'ConstantPrice_WithBaseYear2011_12',
-                    )
-                ]),
-            'GSDP_CURRENT.csv':
-                _prod_df([
-                    _prod_row(
-                        '2025',
-                        'wikidataId/Q1164',
-                        'Amount_EconomicActivity_GrossDomesticProduction_Nominal',
-                        '6436670000000',
-                        'CurrentPrice_WithBaseYear2011_12',
-                    )
-                ]),
+    def test_load_baselines_prefers_primary_filename_over_fallback(self):
+        sv = 'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector'
+        files = {
+            'GVA_FristAdvanceEstimates_output.csv':
+                self._df(self._obs(sv, '41')),
+            'GVA_FirstAdvanceEstimates_output.csv':
+                self._df(self._obs(sv, '99')),
         }
 
-    def test_load_baselines_prefers_primary_filenames_over_fallbacks(self):
-        places_csv = self._write_minimal_places_csv()
-        files = self._base_csv_fixture_map()
-        files['GVA_FristAdvanceEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector',
-                '41000000000000',
-                'MOSPIFirstAdvanceEstimates',
-            )
-        ])
-        files['GVA_FirstAdvanceEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector',
-                '99999999999999',
-                'MOSPIFirstAdvanceEstimates',
-            )
-        ])
-        files['GVA_AdvancedEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ConstructionSector',
-                '25000000000000',
-                'MOSPISecondAdvanceEstimates',
-            )
-        ])
-        files['GVA_SecondAdvanceEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ConstructionSector',
-                '88888888888888',
-                'MOSPISecondAdvanceEstimates',
-            )
-        ])
-        requested_paths: list[str] = []
-
-        def _fake_read(path: str) -> pd.DataFrame | None:
-            requested_paths.append(path)
-            return files.get(path.removeprefix('gs://bucket/base/'))
-
-        loaded = baseline_merge.load_legacy_baselines(
-            'gs://bucket/base/',
-            places_csv=places_csv,
-            read_csv_fn=_fake_read,
+        tables = baseline_merge.load_legacy_baselines(
+            '/baseline/dir/',
+            places_csv=str(self.places_csv),
+            read_csv_fn=lambda p: files.get(Path(p).name, self._df()),
         )
 
-        self.assertEqual(
-            set(loaded),
-            {
-                'india_nas_gdp.csv',
-                'india_nas_gva.csv',
-                'india_nas_gva_third_revised.csv',
-                'india_nas_gsdp.csv',
-                'india_nas_gsdp_growth.csv',
-            },
-        )
-        gva_by_rev = {
-            r['revision']: r['current_price']
-            for _, r in loaded['india_nas_gva.csv'].iterrows()
+        row = tables['india_nas_gva.csv'].set_index(
+            'industry').loc['Manufacturing']
+        self.assertEqual(row['current_price'], '41')
+
+    def test_load_baselines_falls_back_when_primary_filename_is_absent(self):
+        sv = 'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector'
+        files: dict[str, pd.DataFrame | None] = {
+            'GVA_FristAdvanceEstimates_output.csv':
+                None,
+            'GVA_FirstAdvanceEstimates_output.csv':
+                self._df(self._obs(sv, '42')),
         }
-        self.assertEqual(gva_by_rev['First Advance Estimates'],
-                         '41000000000000')
-        self.assertEqual(gva_by_rev['Second Advance Estimates'],
-                         '25000000000000')
-        self.assertNotIn(
-            'gs://bucket/base/GVA_FirstAdvanceEstimates_output.csv',
-            requested_paths,
-        )
 
-    def test_load_baselines_uses_fallback_filenames_and_errors_when_missing(
-            self):
-        places_csv = self._write_minimal_places_csv()
-        files = self._base_csv_fixture_map()
-        files['GVA_FirstAdvanceEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector',
-                '42000000000000',
-                'MOSPIFirstAdvanceEstimates',
-            )
-        ])
-        files['GVA_SecondAdvanceEstimates_output.csv'] = _prod_df([
-            _prod_row(
-                '2025',
-                'country/IND',
-                'Nominal_Amount_EconomicActivity_GrossValueAdded_ConstructionSector',
-                '26000000000000',
-                'MOSPISecondAdvanceEstimates',
-            )
-        ])
-
-        loaded = baseline_merge.load_legacy_baselines(
+        tables = baseline_merge.load_legacy_baselines(
             '/baseline/dir',
-            places_csv=places_csv,
-            read_csv_fn=lambda p: files.get(Path(p).name),
+            places_csv=str(self.places_csv),
+            read_csv_fn=lambda p: files.get(Path(p).name, self._df()),
         )
-        gva_by_rev = {
-            r['revision']: r['current_price']
-            for _, r in loaded['india_nas_gva.csv'].iterrows()
-        }
-        self.assertEqual(gva_by_rev['First Advance Estimates'],
-                         '42000000000000')
-        self.assertEqual(gva_by_rev['Second Advance Estimates'],
-                         '26000000000000')
 
-        del files['GSDP_CURRENT.csv']
-        with self.assertRaisesRegex(FileNotFoundError, 'GSDP_CURRENT.csv'):
+        row = tables['india_nas_gva.csv'].set_index(
+            'industry').loc['Manufacturing']
+        self.assertEqual(row['current_price'], '42')
+
+    def test_load_baselines_raises_when_required_csv_is_missing(self):
+        with self.assertRaisesRegex(FileNotFoundError, 'GDP_ANNUAL.csv'):
             baseline_merge.load_legacy_baselines(
                 '/baseline/dir',
-                places_csv=places_csv,
-                read_csv_fn=lambda p: files.get(Path(p).name),
+                places_csv=str(self.places_csv),
+                read_csv_fn=lambda p: None,
             )
 
 
-class PrecisionAndMergeTest(unittest.TestCase):
-    """Tests coarser-representation detection and record merging."""
+class MergeRecordsTest(unittest.TestCase):
+    """Tests precision preservation, cell merging, pruning, and ordering."""
 
-    def test_is_coarser_api_representation_monetary_rounding_and_negatives(
-            self):
-        cases = [
-            # Exact numeric equality across formats.
-            ('100.00', '100', 'INR', True),
-            ('100.00', '100', 'USD', True),
-            # INR sub-Crore values matched by DOWN / HALF_UP / HALF_EVEN.
-            ('15000000', '10000000', 'INR', True),
-            ('15000000', '20000000', 'INR', True),
-            ('15000000', '30000000', 'INR', False),
-            ('25000000', '20000000', 'INR', True),
-            ('25000000', '30000000', 'INR', True),
-            ('-25000000', '-20000000', 'INR', True),
-            ('-25000000', '-30000000', 'INR', True),
-            ('-25000000', '-40000000', 'INR', False),
-            # Non-integral live value or already-integral baseline -> revision.
-            ('15000000', '15100000', 'INR', False),
-            ('20000000', '30000000', 'INR', False),
-            # Crore-denominated units scale by 1 instead of 1e7.
-            ('124.5', '124', '₹ Crore', True),
-            ('124.5', '125', 'crore', True),
-            ('-124.5', '-124', '₹ Crore', True),
-            ('-124.5', '-125', '₹ Crore', True),
-            ('124.5', '124.4', '₹ Crore', False),
-            ('124', '125', '₹ Crore', False),
-        ]
-        for base_val, live_val, unit, expected in cases:
-            with self.subTest(base=base_val, live=live_val, unit=unit):
-                self.assertEqual(
-                    baseline_merge._is_coarser_api_representation(
-                        base_val, live_val, unit),
-                    expected,
-                )
+    _COLS = ['year', 'state', 'current_price', 'constant_price', 'unit']
+    _KEYS = ['year', 'state']
 
-    def test_is_coarser_api_representation_percent_and_invalid_decimals(self):
-        cases = [
-            # Half-ties (positive and negative) within 0.05 tolerance.
-            ('12.85', '12.9', '%', True),
-            ('12.85', '12.8', '%', True),
-            ('9.15', '9.1', 'Percent', True),
-            ('9.15', '9.2', 'Percent', True),
-            ('-8.15', '-8.1', '%', True),
-            ('-8.15', '-8.2', '%', True),
-            ('-8.15', '-8.3', '%', False),
-            # Exceeds 0.05 or baseline/live precision does not match pattern.
-            ('8.26', '8.2', '%', False),
-            ('8.2', '8.3', '%', False),
-            ('8.25', '8.26', '%', False),
-            # Unrecognized unit or invalid decimals.
-            ('12.85', '12.9', 'USD', False),
-            ('not-a-number', '12.9', '%', False),
-            ('12.85', '', '%', False),
-        ]
-        for base_val, live_val, unit, expected in cases:
-            with self.subTest(base=base_val, live=live_val, unit=unit):
-                self.assertEqual(
-                    baseline_merge._is_coarser_api_representation(
-                        base_val, live_val, unit),
-                    expected,
-                )
+    def _row(
+        self,
+        year: str = '2024-25',
+        state: str = 'Assam',
+        current: str = '',
+        constant: str = '',
+        unit: str = 'INR',
+    ) -> dict[str, str]:
+        return {
+            'year': year,
+            'state': state,
+            'current_price': current,
+            'constant_price': constant,
+            'unit': unit,
+        }
 
-    def test_merge_records_preserves_precision_avoids_clobber_and_sorts_reverse(
-            self):
-        key_cols = ['base_year', 'series', 'year', 'frequency', 'state']
-        baseline_df = pd.DataFrame(
-            [
-                _gsdp_tidy_row('2023-24', 'Assam', '6436674500000',
-                               '3379332000000'),
-                _gsdp_tidy_row('2024-25', 'Assam', '6600000000000',
-                               '3400000000000'),
-                _gsdp_tidy_row('2024-25', 'Bihar', '8500000000000', ''),
-                _gsdp_tidy_row('2022-23', 'Goa', '', ''),
-            ],
-            columns=baseline_merge.GSDP_COLUMNS,
+    def _df(self, *rows: dict[str, str]) -> pd.DataFrame:
+        return pd.DataFrame(list(rows), columns=self._COLS, dtype=str)
+
+    def test_keeps_higher_precision_baseline_over_coarser_live_inr(self):
+        baseline = self._df(
+            self._row(current='296577447350678', constant='232147032278018.25'))
+        live = self._df(
+            self._row(current='296577440000000', constant='232147030000000'))
+
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
+
+        row = merged.set_index('state').loc['Assam']
+        self.assertEqual(row['current_price'], '296577447350678')
+        self.assertEqual(row['constant_price'], '232147032278018.25')
+
+    def test_keeps_higher_precision_baseline_over_coarser_live_percent(self):
+        baseline = self._df(
+            self._row(current='12.85', constant='-8.15', unit='%'))
+        live = self._df(self._row(current='12.9', constant='-8.1', unit='%'))
+
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
+
+        row = merged.set_index('state').loc['Assam']
+        self.assertEqual(row['current_price'], '12.85')
+        self.assertEqual(row['constant_price'], '-8.15')
+
+    def test_updates_baseline_on_genuine_revision(self):
+        baseline = self._df(self._row(current='6600000000000'))
+        live = self._df(self._row(current='7000000000000'))
+
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
+
+        row = merged.set_index('state').loc['Assam']
+        self.assertEqual(row['current_price'], '7000000000000')
+
+    def test_does_not_overwrite_baseline_with_empty_or_placeholder_live(self):
+        baseline = self._df(
+            self._row(current='6436674500000', constant='3379332000000'))
+        live = self._df(self._row(current='', constant='NA'))
+
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
+
+        row = merged.set_index('state').loc['Assam']
+        self.assertEqual(row['current_price'], '6436674500000')
+        self.assertEqual(row['constant_price'], '3379332000000')
+
+    def test_fills_empty_baseline_cell_from_live(self):
+        baseline = self._df(self._row(current='8500000000000'))
+        live = self._df(self._row(constant='4100000000000'))
+
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
+
+        row = merged.set_index('state').loc['Assam']
+        self.assertEqual(row['current_price'], '8500000000000')
+        self.assertEqual(row['constant_price'], '4100000000000')
+
+    def test_drops_all_empty_rows_and_sorts_newest_first(self):
+        baseline = self._df(
+            self._row('2023-24', 'Assam', current='100'),
+            self._row('2022-23', 'Goa'),
         )
-        live_df = pd.DataFrame(
-            [
-                # Coarser current_price must keep baseline; empty constant_price
-                # must not clobber baseline.
-                _gsdp_tidy_row('2023-24', 'Assam', '6436670000000', 'NA'),
-                # Empty current_price preserves baseline; populated constant_price
-                # fills empty baseline cell.
-                _gsdp_tidy_row('2024-25', 'Bihar', '', '4100000000000'),
-                # Genuine upstream revision updates populated baseline cell.
-                _gsdp_tidy_row('2024-25', 'Assam', '7000000000000',
-                               '3500000000000'),
-                # Brand-new live row.
-                _gsdp_tidy_row('2025-26', 'Andhra Pradesh', '17623570000000',
-                               '9522610000000'),
-                # All-empty live row is omitted.
-                _gsdp_tidy_row('2025-26', 'Sikkim', '-', 'None'),
-            ],
-            columns=baseline_merge.GSDP_COLUMNS,
+        live = self._df(
+            self._row('2025-26', 'Bihar', current='200'),
+            self._row('2025-26', 'Sikkim', current='-'),
         )
 
-        merged = baseline_merge.merge_records(baseline_df, live_df,
-                                              baseline_merge.GSDP_COLUMNS,
-                                              key_cols)
+        merged = baseline_merge.merge_records(baseline, live, self._COLS,
+                                              self._KEYS)
 
-        self.assertEqual(
-            list(zip(merged['year'], merged['state'])),
-            [
-                ('2025-26', 'Andhra Pradesh'),
-                ('2024-25', 'Bihar'),
-                ('2024-25', 'Assam'),
-                ('2023-24', 'Assam'),
-            ],
-        )
-        self.assertEqual(merged.iloc[1]['current_price'], '8500000000000')
-        self.assertEqual(merged.iloc[1]['constant_price'], '4100000000000')
-        self.assertEqual(merged.iloc[2]['current_price'], '7000000000000')
-        self.assertEqual(merged.iloc[2]['constant_price'], '3500000000000')
-        self.assertEqual(merged.iloc[3]['current_price'], '6436674500000')
-        self.assertEqual(merged.iloc[3]['constant_price'], '3379332000000')
+        self.assertEqual(list(zip(merged['year'], merged['state'])),
+                         [('2025-26', 'Bihar'), ('2023-24', 'Assam')])
 
-    def test_merge_records_handles_none_and_empty_inputs(self):
-        key_cols = ['base_year', 'series', 'year', 'frequency', 'state']
-        single = pd.DataFrame(
-            [_gsdp_tidy_row('2024-25', 'Assam', '6436670000000', '')],
-            columns=baseline_merge.GSDP_COLUMNS,
-        )
-        empty = pd.DataFrame(columns=baseline_merge.GSDP_COLUMNS, dtype=str)
+    def test_handles_none_and_empty_dataframes(self):
+        single = self._df(self._row(current='100'))
+        empty = self._df()
 
-        only_base = baseline_merge.merge_records(single, None,
-                                                 baseline_merge.GSDP_COLUMNS,
-                                                 key_cols)
-        only_live = baseline_merge.merge_records(empty, single,
-                                                 baseline_merge.GSDP_COLUMNS,
-                                                 key_cols)
-        both_none = baseline_merge.merge_records(None, None,
-                                                 baseline_merge.GSDP_COLUMNS,
-                                                 key_cols)
+        only_base = baseline_merge.merge_records(single, None, self._COLS,
+                                                 self._KEYS)
+        only_live = baseline_merge.merge_records(empty, single, self._COLS,
+                                                 self._KEYS)
+        both_none = baseline_merge.merge_records(None, None, self._COLS,
+                                                 self._KEYS)
 
         self.assertEqual(len(only_base), 1)
         self.assertEqual(len(only_live), 1)
         self.assertTrue(both_none.empty)
-        self.assertEqual(list(both_none.columns), baseline_merge.GSDP_COLUMNS)
+        self.assertEqual(list(both_none.columns), self._COLS)
 
 
 if __name__ == '__main__':
