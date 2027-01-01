@@ -31,23 +31,31 @@ Produces three deterministic artifacts in --output_dir:
 
 import argparse
 import csv
-import gzip
 import io
 import math
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 
 _CODEDIR = os.path.dirname(os.path.abspath(__file__))
-_UTIL_DIR = os.path.abspath(os.path.join(_CODEDIR, "../../util"))
+_REPO_ROOT = os.path.abspath(os.path.join(_CODEDIR, "../.."))
+_UTIL_DIR = os.path.join(_REPO_ROOT, "util")
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
 if _UTIL_DIR not in sys.path:
     sys.path.insert(1, _UTIL_DIR)
 
 from absl import logging
 import file_util
+
+from statvar_imports.dartmouth_atlas_medicare import historical_readers
+
+iter_tfrecord_payloads = historical_readers.iter_tfrecord_payloads
+iter_svobs_from_tfrecord = historical_readers.iter_svobs_from_tfrecord
+iter_svobs_from_mcf = historical_readers.iter_svobs_from_mcf
+iter_svobs_from_file = historical_readers.iter_svobs_from_file
 
 DEFAULT_CNS_DIR = (
     "/cns/jv-d/home/datcom/v3_resolved_mcf/dartmouth_atlas/stat_pop")
@@ -183,10 +191,7 @@ def strip_quotes_and_prefix(raw: str) -> str:
     text = (raw or "").strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
         text = text[1:-1].strip()
-    for prefix in ("dcid:", "dcs:"):
-        if text.startswith(prefix):
-            text = text[len(prefix):].strip()
-    return text
+    return text.removeprefix("dcid:").strip().removeprefix("dcs:").strip()
 
 
 def is_valid_historical_place(place: str) -> bool:
@@ -258,10 +263,28 @@ def atomic_write_text(target_path: Path, content: str) -> None:
         raise
 
 
+def _list_cns_matches(pattern: str) -> list[str]:
+    """Lists non-directory CNS paths matching pattern via fileutil."""
+    res = subprocess.run(
+        ["fileutil", "ls", pattern],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    return [
+        stripped for line in res.stdout.splitlines()
+        if (stripped := line.strip()) and not stripped.endswith("/")
+    ]
+
+
 def list_subtable_data_files(source_dir: str, subtable: str) -> list[str]:
     """Lists resolved TFRecord (preferred) or MCF files for a sub-table."""
     base = source_dir.rstrip("/")
-    if base.startswith("/cns/"):
+    if base.startswith(("/cns/", "gs://")):
+        lister = (_list_cns_matches
+                  if base.startswith("/cns/") else file_util.file_get_matching)
         patterns = (
             f"{base}/{subtable}/graph.tfrecord*",
             f"{base}/{subtable}.tfrecord*",
@@ -269,46 +292,25 @@ def list_subtable_data_files(source_dir: str, subtable: str) -> list[str]:
             f"{base}/{subtable}.mcf",
         )
         for pattern in patterns:
-            res = subprocess.run(
-                ["fileutil", "ls", pattern],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0:
-                matches = sorted(
-                    line.strip()
-                    for line in res.stdout.splitlines()
-                    if line.strip() and not line.strip().endswith("/"))
-                if matches:
-                    return matches
-        return []
-
-    if base.startswith("gs://"):
-        for pattern in (
-                f"{base}/{subtable}/graph.tfrecord*",
-                f"{base}/{subtable}.tfrecord*",
-                f"{base}/{subtable}/nodes.mcf*",
-                f"{base}/{subtable}.mcf",
-        ):
-            matches = sorted(file_util.file_get_matching(pattern))
+            matches = sorted(lister(pattern))
             if matches:
                 return matches
         return []
 
     local_base = Path(base)
     subdir = local_base / subtable
-    if subdir.is_dir():
-        for glob_pat in ("graph.tfrecord*", "nodes.mcf*"):
-            matches = sorted(
-                str(p) for p in subdir.glob(glob_pat) if p.is_file())
-            if matches:
-                return matches
-    for glob_pat in (f"{subtable}.tfrecord*", f"{subtable}.mcf"):
-        flat_matches = sorted(
-            str(p) for p in local_base.glob(glob_pat) if p.is_file())
-        if flat_matches:
-            return flat_matches
+    local_searches = (
+        (subdir, "graph.tfrecord*"),
+        (subdir, "nodes.mcf*"),
+        (local_base, f"{subtable}.tfrecord*"),
+        (local_base, f"{subtable}.mcf"),
+    )
+    for root, glob_pat in local_searches:
+        if not root.is_dir():
+            continue
+        matches = sorted(str(p) for p in root.glob(glob_pat) if p.is_file())
+        if matches:
+            return matches
     return []
 
 
@@ -334,208 +336,9 @@ def stage_file_to_local(remote_path: str, stage_dir: Path, idx: int) -> Path:
     return Path(remote_path)
 
 
-def _read_varint(buf: memoryview, pos: int) -> tuple[int, int]:
-    """Reads an unsigned base-128 varint from buf starting at pos."""
-    result = 0
-    shift = 0
-    length = len(buf)
-    while pos < length:
-        byte = buf[pos]
-        pos += 1
-        result |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return result, pos
-        shift += 7
-        if shift >= 70:
-            raise ValueError("Malformed protobuf varint")
-    raise ValueError("Truncated protobuf varint")
-
-
-def _iter_proto_fields(buf: bytes | memoryview):
-    """Yields (field_number, wire_type, raw_value) from a protobuf message."""
-    view = buf if isinstance(buf, memoryview) else memoryview(buf)
-    pos = 0
-    end = len(view)
-    while pos < end:
-        tag, pos = _read_varint(view, pos)
-        field_num = tag >> 3
-        wire_type = tag & 0x07
-        if wire_type == 0:
-            val, pos = _read_varint(view, pos)
-            yield field_num, wire_type, val
-        elif wire_type == 1:
-            if pos + 8 > end:
-                raise ValueError("Truncated fixed64 field")
-            yield field_num, wire_type, view[pos:pos + 8]
-            pos += 8
-        elif wire_type == 2:
-            sub_len, pos = _read_varint(view, pos)
-            if pos + sub_len > end:
-                raise ValueError("Truncated length-delimited field")
-            yield field_num, wire_type, view[pos:pos + sub_len]
-            pos += sub_len
-        elif wire_type == 5:
-            if pos + 4 > end:
-                raise ValueError("Truncated fixed32 field")
-            yield field_num, wire_type, view[pos:pos + 4]
-            pos += 4
-        else:
-            raise ValueError(f"Unsupported protobuf wire type: {wire_type}")
-
-
-def _decode_vals_first_str(vals_bytes: memoryview) -> str:
-    """Extracts the first string value from datacommons.proto.MCFGraph.Vals."""
-    for fnum, wtype, raw in _iter_proto_fields(vals_bytes):
-        if wtype != 2:
-            continue
-        if fnum == 1:  # repeated string val = 1 (deprecated)
-            return bytes(raw).decode("utf-8", errors="replace")
-        if fnum == 2:  # repeated TypedVal typed_val = 2
-            for tv_fnum, tv_wtype, tv_raw in _iter_proto_fields(raw):
-                if tv_fnum == 2 and tv_wtype == 2:  # string val = 2
-                    return bytes(tv_raw).decode("utf-8", errors="replace")
-    return ""
-
-
-def _decode_prop_vals(prop_vals_bytes: memoryview) -> dict[str, str]:
-    """Decodes datacommons.proto.MCFGraph.PropVals into dict[prop, val]."""
-    pvs: dict[str, str] = {}
-    for fnum, wtype, entry_raw in _iter_proto_fields(prop_vals_bytes):
-        if fnum != 1 or wtype != 2:  # map<string, Vals> pv = 1
-            continue
-        prop_key = ""
-        prop_val = ""
-        for mfnum, mwtype, mraw in _iter_proto_fields(entry_raw):
-            if mfnum == 1 and mwtype == 2:
-                prop_key = bytes(mraw).decode("utf-8", errors="replace")
-            elif mfnum == 2 and mwtype == 2:
-                prop_val = _decode_vals_first_str(mraw)
-        if prop_key:
-            pvs[prop_key] = prop_val
-    return pvs
-
-
-def _decode_sv_obs_series(series_bytes: memoryview):
-    """Yields SVObs dicts from datacommons.proto.MCFStatVarObsSeries."""
-    about = ""
-    variable = ""
-    period = ""
-    obs_entries: list[memoryview] = []
-
-    for fnum, wtype, raw in _iter_proto_fields(series_bytes):
-        if wtype != 2:
-            continue
-        if fnum == 1:  # Key key = 1
-            for kfnum, kwtype, kraw in _iter_proto_fields(raw):
-                if kwtype != 2:
-                    continue
-                if kfnum == 1:
-                    about = bytes(kraw).decode("utf-8", errors="replace")
-                elif kfnum == 2:
-                    variable = bytes(kraw).decode("utf-8", errors="replace")
-                elif kfnum == 4:
-                    period = bytes(kraw).decode("utf-8", errors="replace")
-        elif fnum == 2:  # repeated StatVarObs sv_obs_list = 2
-            obs_entries.append(raw)
-
-    for obs_raw in obs_entries:
-        date_str = ""
-        num_val: float | None = None
-        text_val: str | None = None
-        extra_pvs: dict[str, str] = {}
-        for ofnum, owtype, oraw in _iter_proto_fields(obs_raw):
-            if ofnum == 1 and owtype == 2:  # string date = 1
-                date_str = bytes(oraw).decode("utf-8", errors="replace")
-            elif ofnum == 2 and owtype == 1:  # double number = 2
-                num_val = struct.unpack("<d", oraw)[0]
-            elif ofnum == 3 and owtype == 2:  # string text = 3
-                text_val = bytes(oraw).decode("utf-8", errors="replace")
-            elif ofnum == 4 and owtype == 2:  # MCFGraph.PropVals pvs = 4
-                extra_pvs = _decode_prop_vals(oraw)
-
-        node: dict[str, object] = {
-            "typeOf": "StatVarObservation",
-            "observationAbout": about,
-            "variableMeasured": variable,
-            "observationDate": date_str,
-            "observationPeriod": period,
-        }
-        if extra_pvs:
-            node.update(extra_pvs)
-        if num_val is not None:
-            node["_number_value"] = num_val
-        elif text_val is not None:
-            node["value"] = text_val
-        yield node
-
-
-def iter_tfrecord_payloads(tfrecord_path: Path):
-    """Streams raw record payloads from a plain or gzip-compressed TFRecord."""
-    with tfrecord_path.open("rb") as raw_fh:
-        magic = raw_fh.read(2)
-    is_gzip = tfrecord_path.name.endswith(".gz") or magic == b"\x1f\x8b"
-    opener = gzip.open if is_gzip else open
-    with opener(tfrecord_path, "rb") as fh:
-        while True:
-            header = fh.read(12)
-            if not header:
-                break
-            if len(header) < 12:
-                raise RuntimeError(
-                    f"Truncated TFRecord header in {tfrecord_path}")
-            rec_len, _crc_len = struct.unpack("<QI", header)
-            body = fh.read(rec_len + 4)
-            if len(body) < rec_len + 4:
-                raise RuntimeError(
-                    f"Truncated TFRecord payload in {tfrecord_path}")
-            yield memoryview(body)[:rec_len]
-
-
-def iter_svobs_from_tfrecord(tfrecord_path: Path):
-    """Streams StatVarObservation dicts from an MCFOptimizedGraph TFRecord."""
-    for payload in iter_tfrecord_payloads(tfrecord_path):
-        for fnum, wtype, raw in _iter_proto_fields(payload):
-            # MCFOptimizedGraph.sv_obs_series = 1
-            if fnum == 1 and wtype == 2:
-                yield from _decode_sv_obs_series(raw)
-
-
-def iter_svobs_from_mcf(mcf_path: Path):
-    """Streams StatVarObservation nodes from a text MCF file in O(1) memory."""
-    node: dict[str, object] = {}
-
-    def _is_svobs(cur: dict[str, object]) -> bool:
-        return "StatVarObservation" in str(cur.get("typeOf", ""))
-
-    with mcf_path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                if node:
-                    if _is_svobs(node):
-                        yield node
-                    node = {}
-                continue
-            if ":" not in line:
-                continue
-            key, val = line.split(":", 1)
-            key = key.strip()
-            val = val.strip()
-            if key == "Node" and node:
-                if _is_svobs(node):
-                    yield node
-                node = {}
-            node[key] = val
-    if node and _is_svobs(node):
-        yield node
-
-
-def iter_svobs_from_file(local_path: Path):
-    """Dispatches local_path to the TFRecord or text MCF streaming parser."""
-    if ".tfrecord" in local_path.name:
-        yield from iter_svobs_from_tfrecord(local_path)
-    else:
-        yield from iter_svobs_from_mcf(local_path)
+def _first_present(row: dict[str, str], keys: tuple[str, ...]) -> str:
+    """Returns the first non-empty value in row for the given keys."""
+    return next((val for key in keys if (val := row.get(key))), "")
 
 
 def parse_reim_csv_overrides(reim_csv_path: str) -> dict[tuple[str, str], str]:
@@ -554,12 +357,11 @@ def parse_reim_csv_overrides(reim_csv_path: str) -> dict[tuple[str, str], str]:
             if "priceagesexrace" not in adj or "total" not in reim_for:
                 continue
             year = strip_quotes_and_prefix(
-                row.get("year") or row.get("observationdate") or "")
+                _first_present(row, ("year", "observationdate")))
             if not year.isdigit() or len(year) != 4:
                 continue
             place = strip_quotes_and_prefix(
-                row.get("geoid") or row.get("place") or
-                row.get("observationabout") or "")
+                _first_present(row, ("geoid", "place", "observationabout")))
             if not place:
                 continue
             if place.isdigit():
@@ -573,8 +375,8 @@ def parse_reim_csv_overrides(reim_csv_path: str) -> dict[tuple[str, str], str]:
             if not is_valid_historical_place(place):
                 continue
             val_parsed = clean_numeric_value(
-                row.get("value") or row.get("reimbursement") or
-                row.get("measuredvalue") or "")
+                _first_present(row,
+                               ("value", "reimbursement", "measuredvalue")))
             if val_parsed is None:
                 continue
             overrides[(year, place)] = val_parsed[1]
@@ -632,7 +434,7 @@ def consolidate_baseline(
                         continue
                     place = strip_quotes_and_prefix(
                         str(node.get("observationAbout", "")))
-                    if not place or "/" not in place:
+                    if "/" not in place:
                         continue
                     sv = strip_quotes_and_prefix(
                         str(node.get("variableMeasured", "")))
@@ -667,8 +469,9 @@ def consolidate_baseline(
                                                   val_float > existing[1]):
                             observations[key] = (period, val_float, val_str,
                                                  False)
-                    elif key not in observations:
-                        observations[key] = (period, val_float, val_str, False)
+                    else:
+                        observations.setdefault(
+                            key, (period, val_float, val_str, False))
 
             logging.info("Parsed %d valid observations from %s (%d files)",
                          table_rows, subtable, len(data_files))
@@ -728,10 +531,9 @@ def consolidate_baseline(
                                   _exact)) in enumerate(sorted_mcf_items):
         about_dcid = f"dcid:{place}"
         sv_dcid = f"dcid:{sv}"
-        obs_date_mcf = year if year.isdigit() else f'"{year}"'
         mcf_lines.append(f"Node: E:DartmouthHistorical->E{idx}\n"
                          f"typeOf: dcs:StatVarObservation\n"
-                         f"observationDate: {obs_date_mcf}\n"
+                         f"observationDate: {year}\n"
                          f"observationAbout: {about_dcid}\n"
                          f"variableMeasured: {sv_dcid}\n"
                          f"value: {val_str}\n"
@@ -741,9 +543,7 @@ def consolidate_baseline(
     atomic_write_text(tmcf_path, COMMON_TMCF_CONTENT)
     atomic_write_text(mcf_path, "".join(mcf_lines))
 
-    unique_svs = sorted({sv for _, _, sv in observations})
-    unique_places = {place for _, place, _ in observations}
-    unique_years = sorted({year for year, _, _ in observations})
+    years, places, svs = zip(*observations)
     logging.info(
         "Consolidated %d CSV observations and %d unaltered baseline MCF "
         "observations (%d filtered from CSV; %d StatVars, "
@@ -751,10 +551,10 @@ def consolidate_baseline(
         csv_rows_written,
         len(baseline_observations),
         len(observations) - csv_rows_written,
-        len(unique_svs),
-        len(unique_places),
-        unique_years[0],
-        unique_years[-1],
+        len(set(svs)),
+        len(set(places)),
+        min(years),
+        max(years),
         csv_path,
         tmcf_path,
         mcf_path,
