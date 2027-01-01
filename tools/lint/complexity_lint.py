@@ -178,7 +178,6 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
     ),
     175: (
         'scripts/earthengine/raster_to_csv.py',
-        'scripts/opportunity_insights_outcomes/preprocess.py',
         'scripts/us_census/acs5yr/subject_tables/common/helper_functions.py',
         'scripts/us_census/pep/annual_population/preprocess.py',
         'statvar_imports/australia_statistics/process.py',

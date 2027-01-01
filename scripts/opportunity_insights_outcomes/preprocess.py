@@ -15,6 +15,7 @@
 
 import concurrent.futures
 import csv
+import itertools
 import math
 import os
 import re
@@ -132,12 +133,7 @@ _MULTI_WORD_TOKEN_REWRITES = (
 
 def _is_valid_number(val: str) -> bool:
     """Returns True if val is a non-placeholder finite numeric string."""
-    if not val or val.upper() in _MISSING_VALUE_PLACEHOLDERS:
-        return False
-    try:
-        return math.isfinite(float(val))
-    except ValueError:
-        return False
+    return bool(_format_valid_number(val))
 
 
 def str_from_number(number: int | float | str,
@@ -153,8 +149,7 @@ def str_from_number(number: int | float | str,
 
 def _format_valid_number(val: str) -> str:
     """Parses and formats a numeric cell string in a single pass, returning '' if invalid."""
-    if (not val or val in _MISSING_VALUE_PLACEHOLDERS or
-            val.upper() in _MISSING_VALUE_PLACEHOLDERS):
+    if not val or val.upper() in _MISSING_VALUE_PLACEHOLDERS:
         return ''
     try:
         num = float(val)
@@ -171,72 +166,62 @@ def _to_positive_int_str(val, width: int = 0) -> str:
     """Returns a zero-padded positive integer string if val is a valid positive integer, else ''."""
     if val is None:
         return ''
-    text = str(val).strip()
-    if not text or text.upper() in _MISSING_VALUE_PLACEHOLDERS:
-        return ''
     try:
-        num = float(text)
+        num = float(str(val).strip())
         if math.isfinite(num) and num > 0 and num.is_integer():
-            return f'{int(num):0{width}d}' if width > 0 else str(int(num))
+            return f'{int(num):0{width}d}'
     except (ValueError, TypeError, OverflowError):
         pass
     return ''
 
 
+_GEO_ID_SPECS = {
+    'county': ('geoId/', (('state', 2), ('county', 3))),
+    'tract': ('geoId/', (('state', 2), ('county', 3), ('tract', 6))),
+    'commuting_zone': ('geoId/cz', (('cz', 5),)),
+}
+
+
 def format_geo_id(row: dict, geo_level: str) -> str:
     """Returns the Data Commons geoId dcid for a CSV row."""
-    if geo_level == 'county':
-        s = _to_positive_int_str(row.get('state'), 2)
-        c = _to_positive_int_str(row.get('county'), 3)
-        return f'geoId/{s}{c}' if s and c else ''
-    if geo_level == 'tract':
-        s = _to_positive_int_str(row.get('state'), 2)
-        c = _to_positive_int_str(row.get('county'), 3)
-        t = _to_positive_int_str(row.get('tract'), 6)
-        return f'geoId/{s}{c}{t}' if s and c and t else ''
-    if geo_level == 'commuting_zone':
-        cz = _to_positive_int_str(row.get('cz'), 5)
-        return f'geoId/cz{cz}' if cz else ''
-    raise ValueError(f'Unsupported geo_level: {geo_level}')
+    spec = _GEO_ID_SPECS.get(geo_level)
+    if spec is None:
+        raise ValueError(f'Unsupported geo_level: {geo_level}')
+    prefix, fields = spec
+    parts = [_to_positive_int_str(row.get(col), width) for col, width in fields]
+    return f'{prefix}{"".join(parts)}' if all(parts) else ''
+
+
+_RACE_PAT = 'pooled|aian|asian|black|hisp|natam|white|other'
+_GENDER_PAT = 'pooled|male|female'
+_KID_N_RE = re.compile(rf'(?:kid_)?(({_RACE_PAT})_({_GENDER_PAT}))_(?:n|count)')
+_BLW_P50_RE = re.compile(
+    rf'(?:kid_)?(({_RACE_PAT})_({_GENDER_PAT}))_blw_p50_(?:n|count)')
 
 
 def normalize_column_header(col: str,
                             dataset_mode: str = 'baseline_1978_1983',
                             cohort_token: str = '') -> str:
     """Normalizes column tokens into single-word PVMAP tokens, strips 'pooled', and appends cohort token."""
-    race_pat = 'pooled|aian|asian|black|hisp|natam|white|other'
-    gender_pat = 'pooled|male|female'
-
-    kid_n_match = re.fullmatch(
-        f'(?:kid_)?(({race_pat})_({gender_pat}))_(?:n|count)', col)
-    if kid_n_match:
-        base_col = f'kidn_{kid_n_match.group(1)}'
-        if dataset_mode == 'late_cohort_1984_1989':
-            normalized = f'{base_col}_latekidn'
-        else:
-            normalized = f'{base_col}_{cohort_token}' if cohort_token else base_col
-        return '_'.join(t for t in normalized.split('_') if t != 'pooled')
-
-    blw_p50_match = re.fullmatch(
-        f'(?:kid_)?(({race_pat})_({gender_pat}))_blw_p50_(?:n|count)', col)
-    if blw_p50_match:
-        base_col = f'kidblwp50_{blw_p50_match.group(1)}'
-        normalized = f'{base_col}_{cohort_token}' if cohort_token else base_col
-        return '_'.join(t for t in normalized.split('_') if t != 'pooled')
-
-    if dataset_mode == 'late_cohort_1984_1989':
-        if col.startswith('jail_'):
-            normalized = f'{col}_latejail'
-        else:
-            normalized = f'{col}_late'
-    elif cohort_token:
-        normalized = f'{col}_{cohort_token}'
+    is_late = dataset_mode == 'late_cohort_1984_1989'
+    if (kid_n_match := _KID_N_RE.fullmatch(col)):
+        normalized = f'kidn_{kid_n_match.group(1)}'
+        suffix = 'latekidn' if is_late else cohort_token
+    elif (blw_p50_match := _BLW_P50_RE.fullmatch(col)):
+        normalized = f'kidblwp50_{blw_p50_match.group(1)}'
+        suffix = cohort_token
     else:
         normalized = col
+        for old_tok, new_tok in _MULTI_WORD_TOKEN_REWRITES:
+            normalized = re.sub(r'(^|_)' + old_tok + r'(?=_|$)',
+                                r'\1' + new_tok, normalized)
+        if is_late:
+            suffix = 'latejail' if col.startswith('jail_') else 'late'
+        else:
+            suffix = cohort_token
 
-    for old_tok, new_tok in _MULTI_WORD_TOKEN_REWRITES:
-        normalized = re.sub(r'(^|_)' + old_tok + r'(?=_|$)', r'\1' + new_tok,
-                            normalized)
+    if suffix:
+        normalized = f'{normalized}_{suffix}'
     return '_'.join(t for t in normalized.split('_') if t != 'pooled')
 
 
@@ -348,9 +333,7 @@ def _resolve_headers_via_svp(
                 f'Required input file not found for {filename}: {input_path}')
         with open(input_path, mode='r', encoding='utf-8') as f:
             reader = csv.reader(f)
-            raw_headers = next(reader)
-            col_indices = {h: i for i, h in enumerate(raw_headers)}
-            data_cols = [c for c in raw_headers if c not in _NON_DATA_COLUMNS]
+            col_indices, data_col_positions = _index_headers(next(reader))
             if dataset_mode == 'annual_cohort_1978_1992':
                 cohort_years = set(_DEFAULT_COHORT_YEARS)
                 for row in reader:
@@ -362,7 +345,7 @@ def _resolve_headers_via_svp(
             else:
                 cohorts = ['']
         for cohort_tok in cohorts:
-            for c in data_cols:
+            for _, c in data_col_positions:
                 norm_h = normalize_column_header(c, dataset_mode, cohort_tok)
                 if norm_h not in seen:
                     seen.add(norm_h)
@@ -379,8 +362,11 @@ def _resolve_headers_via_svp(
                       newline='') as s_file:
                 w = csv.writer(s_file)
                 w.writerow(['geo_id'] + chunk_headers)
-                w.writerow([f'geoId/seed{chunk_idx:03d}'] +
-                           [str(i + 1) for i in range(len(chunk_headers))])
+                w.writerow([
+                    f'geoId/seed{chunk_idx:03d}',
+                    *range(1,
+                           len(chunk_headers) + 1),
+                ])
             seed_files.append(seed_path)
 
         out_prefix = os.path.join(tmpdir, 'sv_seed')
@@ -432,10 +418,9 @@ def _resolve_headers_via_svp(
                     row.get('unit', ''),
                 )
 
-        unmapped_cohorts = (sorted(discovered_cohort_tokens -
-                                   pvmap_keys) if pvmap_keys else [])
-        if unmapped_cohorts:
-            unmapped_suffixes = tuple(f'_{c}' for c in unmapped_cohorts)
+        if pvmap_keys:
+            unmapped_suffixes = tuple(
+                f'_{c}' for c in discovered_cohort_tokens - pvmap_keys)
             for h in list(header_to_sv):
                 if h.endswith(unmapped_suffixes):
                     del header_to_sv[h]
@@ -469,11 +454,23 @@ _REQUIRED_GEO_COLS = {
 }
 
 
+def _index_headers(
+        raw_headers: list[str]) -> tuple[dict[str, int], list[tuple[int, str]]]:
+    """Maps header names to column indices and returns non-metadata (pos, name) pairs."""
+    col_indices: dict[str, int] = {}
+    data_col_positions: list[tuple[int, str]] = []
+    for i, h in enumerate(raw_headers):
+        col_indices[h] = i
+        if h not in _NON_DATA_COLUMNS:
+            data_col_positions.append((i, h))
+    return col_indices, data_col_positions
+
+
 def _extract_row_cell(row: list[str], pos: int | None) -> str:
     """Safely returns stripped cell value at pos if within row bounds, else ''."""
-    if pos is None or pos < 0 or pos >= len(row):
-        return ''
-    return row[pos].strip()
+    if pos is not None and 0 <= pos < len(row):
+        return row[pos].strip()
+    return ''
 
 
 def _parse_cohort(row: list[str], col_indices: dict[str, int]) -> str:
@@ -500,27 +497,12 @@ def _validate_required_columns(
 def _format_geo_from_row_list(row: list[str], col_indices: dict[str, int],
                               geo_level: str) -> str:
     """Formats geoId/<FIPS> or geoId/cz<ID> directly from a csv.reader row list."""
-    if geo_level == 'county':
-        return format_geo_id(
-            {
-                'state': _extract_row_cell(row, col_indices.get('state')),
-                'county': _extract_row_cell(row, col_indices.get('county')),
-            },
-            'county',
-        )
-    if geo_level == 'tract':
-        return format_geo_id(
-            {
-                'state': _extract_row_cell(row, col_indices.get('state')),
-                'county': _extract_row_cell(row, col_indices.get('county')),
-                'tract': _extract_row_cell(row, col_indices.get('tract')),
-            },
-            'tract',
-        )
-    return format_geo_id(
-        {'cz': _extract_row_cell(row, col_indices.get('cz'))},
-        'commuting_zone',
-    )
+    target_level = geo_level if geo_level in _GEO_ID_SPECS else 'commuting_zone'
+    _, fields = _GEO_ID_SPECS[target_level]
+    geo_row = {
+        col: _extract_row_cell(row, col_indices.get(col)) for col, _ in fields
+    }
+    return format_geo_id(geo_row, target_level)
 
 
 def _compute_chunk_size(rows_per_chunk: int, num_data_cols: int) -> int:
@@ -529,6 +511,22 @@ def _compute_chunk_size(rows_per_chunk: int, num_data_cols: int) -> int:
         return max(1, rows_per_chunk)
     target_cells = rows_per_chunk * 3_500
     return max(1_000, min(50_000, target_cells // max(1, num_data_cols)))
+
+
+def _build_col_specs(
+    data_col_positions: list[tuple[int, str]],
+    dataset_mode: str,
+    header_to_sv: dict[str, tuple[str, str, str, str]],
+    cohort_token: str = '',
+) -> list[tuple[int, str, str, str, str]]:
+    """Builds (col_pos, obs_date, obs_period, var_measured, unit) tuples for mapped columns."""
+    specs = []
+    for pos, h in data_col_positions:
+        sv_meta = header_to_sv.get(
+            normalize_column_header(h, dataset_mode, cohort_token))
+        if sv_meta:
+            specs.append((pos, *sv_meta))
+    return specs
 
 
 def _expand_chunk_worker(args: tuple) -> int:
@@ -551,12 +549,9 @@ def _expand_chunk_worker(args: tuple) -> int:
                                                 encoding='utf-8',
                                                 newline='') as outfile:
         raw_headers = next(csv.reader([infile.readline()]), [])
-        col_indices = {h: i for i, h in enumerate(raw_headers)}
+        col_indices, data_col_positions = _index_headers(raw_headers)
         _validate_required_columns(col_indices, geo_level, dataset_mode,
                                    input_path)
-        data_col_positions = [(i, h)
-                              for i, h in enumerate(raw_headers)
-                              if h not in _NON_DATA_COLUMNS]
 
         writer = csv.writer(outfile)
         writer.writerow([
@@ -568,26 +563,17 @@ def _expand_chunk_worker(args: tuple) -> int:
             'unit',
         ])
 
-        if dataset_mode != 'annual_cohort_1978_1992':
-            col_specs = []
-            for pos, h in data_col_positions:
-                norm_h = normalize_column_header(h, dataset_mode)
-                sv_meta = header_to_sv.get(norm_h)
-                if sv_meta:
-                    col_specs.append(
-                        (pos, sv_meta[0], sv_meta[1], sv_meta[2], sv_meta[3]))
+        is_annual = dataset_mode == 'annual_cohort_1978_1992'
+        if is_annual:
+            cohort_col_specs = {
+                y:
+                    _build_col_specs(data_col_positions, dataset_mode,
+                                     header_to_sv, f'c{y}')
+                for y in _mapped_cohort_years(header_to_sv)
+            }
         else:
-            cohort_col_specs = {}
-            for y in _mapped_cohort_years(header_to_sv):
-                ctok = f'c{y}'
-                specs = []
-                for pos, h in data_col_positions:
-                    norm_h = normalize_column_header(h, dataset_mode, ctok)
-                    sv_meta = header_to_sv.get(norm_h)
-                    if sv_meta:
-                        specs.append((pos, sv_meta[0], sv_meta[1], sv_meta[2],
-                                      sv_meta[3]))
-                cohort_col_specs[y] = specs
+            col_specs = _build_col_specs(data_col_positions, dataset_mode,
+                                         header_to_sv)
 
         if start_offset > 0:
             infile.seek(start_offset)
@@ -595,17 +581,14 @@ def _expand_chunk_worker(args: tuple) -> int:
         else:
             base_row_idx = 0
 
-        reader = csv.reader(infile)
-        for offset_idx, row in enumerate(reader):
-            row_idx = base_row_idx + offset_idx
-            if row_idx < start_row:
-                continue
-            if end_row > 0 and row_idx >= end_row:
-                break
+        slice_start = max(0, start_row - base_row_idx)
+        slice_stop = max(0, end_row - base_row_idx) if end_row > 0 else None
+        for row in itertools.islice(csv.reader(infile), slice_start,
+                                    slice_stop):
             if not row:
                 continue
 
-            if dataset_mode == 'annual_cohort_1978_1992':
+            if is_annual:
                 cohort_str = _parse_cohort(row, col_indices)
                 if not cohort_str:
                     continue
@@ -687,12 +670,11 @@ def prepare_parallel_shards_and_svp_inputs(
 
         with open(input_path, mode='r', encoding='utf-8') as infile:
             raw_headers = next(csv.reader([infile.readline()]), [])
-            col_indices = {h: i for i, h in enumerate(raw_headers)}
+            col_indices, data_col_positions = _index_headers(raw_headers)
             _validate_required_columns(col_indices, geo_level, dataset_mode,
                                        input_path)
-            num_data_cols = sum(
-                1 for h in raw_headers if h not in _NON_DATA_COLUMNS)
-            chunk_size = _compute_chunk_size(rows_per_chunk, num_data_cols)
+            chunk_size = _compute_chunk_size(rows_per_chunk,
+                                             len(data_col_positions))
             row_idx = 0
             while True:
                 if row_idx % chunk_size == 0:
@@ -703,21 +685,20 @@ def prepare_parallel_shards_and_svp_inputs(
                 row_idx += 1
                 total_rows = row_idx
 
-        if total_rows > 0:
-            for start_row in range(0, total_rows, chunk_size):
-                end_row = start_row + chunk_size
-                part_path = f'{sv_output_prefix}_part_{part_idx:04d}.csv'
-                tasks.append((
-                    input_path,
-                    geo_level,
-                    dataset_mode,
-                    start_row,
-                    end_row,
-                    part_path,
-                    header_to_sv,
-                    chunk_offsets.get(start_row, 0),
-                ))
-                part_idx += 1
+        for start_row in range(0, total_rows, chunk_size):
+            end_row = start_row + chunk_size
+            part_path = f'{sv_output_prefix}_part_{part_idx:04d}.csv'
+            tasks.append((
+                input_path,
+                geo_level,
+                dataset_mode,
+                start_row,
+                end_row,
+                part_path,
+                header_to_sv,
+                chunk_offsets.get(start_row, 0),
+            ))
+            part_idx += 1
 
     total_obs = 0
     if tasks:
@@ -728,13 +709,11 @@ def prepare_parallel_shards_and_svp_inputs(
             num_workers,
         )
         if num_workers == 1:
-            for task in tasks:
-                total_obs += _expand_chunk_worker(task)
+            total_obs = sum(map(_expand_chunk_worker, tasks))
         else:
             with concurrent.futures.ProcessPoolExecutor(
                     max_workers=min(num_workers, len(tasks))) as ex:
-                for count in ex.map(_expand_chunk_worker, tasks):
-                    total_obs += count
+                total_obs = sum(ex.map(_expand_chunk_worker, tasks))
 
     logging.info(
         'Parallel shard preparation complete: wrote %d StatVarObservations across %d shards to %s_part_*.csv and %s.tmcf.',
