@@ -171,7 +171,6 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
         'scripts/us_education/california_school_performance/download.py',
         'scripts/us_nces/common/us_education.py',
         'statvar_imports/dartmouth_atlas_medicare/consolidate_historical.py',
-        'statvar_imports/india_mospi/india_national_accounts_statistics/download.py',
         'statvar_imports/opendataforafrica/egypt_census/convert_sdmx_xml_to_csv_test.py',
         'statvar_imports/sweden_census/demographic/download_demographic.py',
         'tools/lint/provenance_mcf_lint.py',

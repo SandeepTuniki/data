@@ -24,15 +24,13 @@ records on top, and atomically writes the 5 tidy input CSVs under input_files/
 for stat_var_processor.py.
 """
 
-from decimal import ROUND_DOWN
-from decimal import ROUND_HALF_EVEN
-from decimal import ROUND_HALF_UP
 from decimal import Decimal
 from decimal import InvalidOperation
 import io
 import json
 import os
 import ssl
+import sys
 import tempfile
 import time
 from typing import Any
@@ -47,71 +45,45 @@ import requests
 from requests.adapters import HTTPAdapter
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_SCRIPT_DIR, '..', '..', '..'))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from statvar_imports.india_mospi.india_national_accounts_statistics import baseline_merge
 
 DEFAULT_API_URL = 'https://api.mospi.gov.in/api/nas/getNasData'
 DEFAULT_GCS_BASELINE_DIR = 'gs://unresolved_mcf/india_mospi/economy/baseline'
-DEFAULT_PLACES_CSV = os.path.join(_SCRIPT_DIR, 'india_nas_places.csv')
+DEFAULT_PLACES_CSV = baseline_merge.DEFAULT_PLACES_CSV
 DEFAULT_RAW_SOURCE_DIR = os.path.join(_SCRIPT_DIR, 'raw_source')
 DEFAULT_INPUT_DIR = os.path.join(_SCRIPT_DIR, 'input_files')
 
-CRORE_SCALE = Decimal('10000000')
-LADAKH_DCID = 'wikidataId/Q200667'
-PUDUCHERRY_DCID = 'wikidataId/Q66743'
+CRORE_SCALE = baseline_merge.CRORE_SCALE
+LADAKH_DCID = baseline_merge.LADAKH_DCID
+PUDUCHERRY_DCID = baseline_merge.PUDUCHERRY_DCID
 
 _GCS_CLIENT: storage.Client | None = None
 
 MAX_PAGE_SIZE = 200
-BASE_YEAR_2011_12 = '2011-12'
+BASE_YEAR_2011_12 = baseline_merge.BASE_YEAR_2011_12
 FREQUENCY_ANNUAL = 1
 FREQUENCY_ANNUAL_LABEL = 'Annual'
-SERIES_CURRENT = 'Current'
+SERIES_CURRENT = baseline_merge.SERIES_CURRENT
 
 INDICATOR_GVA = 1
 INDICATOR_GDP = 5
 INDICATOR_GSDP = 23
 INDICATOR_GSDP_GROWTH = 26
 
-GDP_COLUMNS = [
-    'base_year',
-    'series',
-    'year',
-    'indicator',
-    'frequency',
-    'revision',
-    'current_price',
-    'constant_price',
-    'unit',
-]
+GDP_COLUMNS = baseline_merge.GDP_COLUMNS
 GDP_KEY_COLUMNS = ['base_year', 'series', 'year', 'revision']
 
-GVA_COLUMNS = [
-    'base_year',
-    'series',
-    'year',
-    'indicator',
-    'frequency',
-    'revision',
-    'industry',
-    'current_price',
-    'constant_price',
-    'unit',
-]
+GVA_COLUMNS = baseline_merge.GVA_COLUMNS
 GVA_KEY_COLUMNS = ['base_year', 'series', 'year', 'revision', 'industry']
 
-GSDP_COLUMNS = [
-    'base_year',
-    'series',
-    'year',
-    'indicator',
-    'frequency',
-    'state',
-    'current_price',
-    'constant_price',
-    'unit',
-]
+GSDP_COLUMNS = baseline_merge.GSDP_COLUMNS
 GSDP_KEY_COLUMNS = ['base_year', 'series', 'year', 'state']
 
-VALUE_COLUMNS = ('current_price', 'constant_price')
+VALUE_COLUMNS = baseline_merge.VALUE_COLUMNS
 
 # Revisions matching existing MeasurementMethodEnum values in production schema.
 GDP_ALLOWED_REVISIONS = frozenset({
@@ -150,92 +122,11 @@ _GVA_INDUSTRY_CANONICAL_MAP: dict[str, str] = {
 
 _ALLOWED_CRORE_UNITS = frozenset({'₹ crore', 'rs. crore', 'crore'})
 _ALLOWED_PERCENT_UNITS = frozenset({'%', 'percent', 'percentage'})
-_NON_NUMERIC_PLACEHOLDERS = frozenset({'', 'na', 'n/a', 'null', 'none', '-'})
+_NON_NUMERIC_PLACEHOLDERS = baseline_merge.NON_NUMERIC_PLACEHOLDERS
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
-METHOD_TO_REVISION = {
-    'MOSPIFirstAdvanceEstimates': 'First Advance Estimates',
-    'MOSPISecondAdvanceEstimates': 'Second Advance Estimates',
-    'MOSPIProvisionalEstimates': 'Provisional Estimates',
-    'MOSPISecondRevisedEstimates': 'Second Revised Estimates',
-    'MOSPIThirdRevisedEstimates': 'Third Revised Estimates',
-}
-
-HEADLINE_METHODS = frozenset({
-    'MOSPIFirstAdvanceEstimates',
-    'MOSPISecondAdvanceEstimates',
-    'MOSPIProvisionalEstimates',
-})
-
-# Maps legacy prod StatVar DCID (without leading 'dcid:') to (price_col, industry).
-# FinanceService and PublicAdministrationAndDefenceOrMOSPIOtherService depend on
-# measurementMethod and are resolved via _resolve_gva_statvar().
-_GVA_STATVAR_BASE_MAP: dict[str, tuple[str, str]] = {
-    'Nominal_Amount_EconomicActivity_GrossValueAdded':
-        ('current_price', 'Total Gross Value Added'),
-    'Amount_EconomicActivity_GrossValueAdded_RealValue':
-        ('constant_price', 'Total Gross Value Added'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_AgricultureForestryFishingSector':
-        ('current_price', 'Agriculture, Livestock, Forestry and Fishing'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_AgricultureForestryFishingSector':
-        ('constant_price', 'Agriculture, Livestock, Forestry and Fishing'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_MiningQuarrying':
-        ('current_price', 'Mining and Quarrying'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_MiningQuarrying':
-        ('constant_price', 'Mining and Quarrying'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector':
-        ('current_price', 'Manufacturing'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_ManufacturingSector':
-        ('constant_price', 'Manufacturing'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_ElectricityGasSteamAirConditionSupply':
-        ('current_price',
-         'Electricity, Gas, Water Supply & Other Utility Services'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_ElectricityGasSteamAirConditionSupply':
-        ('constant_price',
-         'Electricity, Gas, Water Supply & Other Utility Services'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_ConstructionSector':
-        ('current_price', 'Construction'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_ConstructionSector':
-        ('constant_price', 'Construction'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_TradeSectorOrTransportStorageSectorOrPublishingBroadcastingInformationActivities':
-        ('current_price',
-         'Trade, Hotels, Transport, Communication & Services Related to Broadcasting'
-        ),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_TradeSectorOrTransportStorageSectorOrPublishingBroadcastingInformationActivities':
-        ('constant_price',
-         'Trade, Hotels, Transport, Communication & Services Related to Broadcasting'
-        ),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_TradeSector':
-        ('current_price', 'Trade, Repair, Hotels and Restaurants'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_TradeSector':
-        ('constant_price', 'Trade, Repair, Hotels and Restaurants'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_TradeSectorOrMaintenanceAndRepairOrRestaurantAndHotels':
-        ('current_price', 'Trade, Repair, Hotels and Restaurants'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_TradeSectorOrMaintenanceAndRepairOrRestaurantAndHotels':
-        ('constant_price', 'Trade, Repair, Hotels and Restaurants'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_TransportStorageSectorOrPublishingBroadcastingInformationActivities':
-        ('current_price',
-         'Transport, Storage, Communication & Services Related to Broadcasting'
-        ),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_TransportStorageSectorOrPublishingBroadcastingInformationActivities':
-        ('constant_price',
-         'Transport, Storage, Communication & Services Related to Broadcasting'
-        ),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_RealEstateOrDwellingRelatedServicesOrProfessionalServices':
-        ('current_price',
-         'Real Estate, Ownership of Dwelling & Professional Services'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_RealEstateOrDwellingRelatedServicesOrProfessionalServices':
-        ('constant_price',
-         'Real Estate, Ownership of Dwelling & Professional Services'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_PublicAdministrationAndDefence':
-        ('current_price', 'Public Administration and Defence'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_PublicAdministrationAndDefence':
-        ('constant_price', 'Public Administration and Defence'),
-    'Nominal_Amount_EconomicActivity_GrossValueAdded_MOSPIOtherService':
-        ('current_price', 'Other Services'),
-    'RealValue_Amount_EconomicActivity_GrossValueAdded_MOSPIOtherService':
-        ('constant_price', 'Other Services'),
-}
+METHOD_TO_REVISION = baseline_merge.METHOD_TO_REVISION
+HEADLINE_METHODS = baseline_merge.HEADLINE_METHODS
 
 FLAGS = flags.FLAGS
 
@@ -346,21 +237,9 @@ def create_session() -> requests.Session:
     return session
 
 
-def _clean_str(value: Any) -> str:
-    if value is None:
-        return ''
-    return str(value).strip()
-
-
-def _clean_optional_str(value: Any) -> str:
-    text = _clean_str(value)
-    if text.lower() in _NON_NUMERIC_PLACEHOLDERS:
-        return ''
-    return text
-
-
-def _clean_numeric_str(value: Any) -> str:
-    return _clean_optional_str(value)
+_clean_str = baseline_merge.clean_str
+_clean_optional_str = baseline_merge.clean_optional_str
+_clean_numeric_str = baseline_merge.clean_numeric_str
 
 
 def _fetch_page(
@@ -548,10 +427,11 @@ def _validate_record_metadata(
             f'Unexpected non-empty quarter {quarter!r} in annual MoSPI '
             f'{context} record: {item}')
     unit = _clean_str(item.get('unit'))
-    allowed_units = (_ALLOWED_CRORE_UNITS
-                     if expect_crore_unit else _ALLOWED_PERCENT_UNITS)
+    if expect_crore_unit:
+        allowed_units, expected_desc = _ALLOWED_CRORE_UNITS, 'Crore'
+    else:
+        allowed_units, expected_desc = _ALLOWED_PERCENT_UNITS, 'Percent'
     if unit.lower() not in allowed_units:
-        expected_desc = 'Crore' if expect_crore_unit else 'Percent'
         raise ValueError(
             f'Unexpected MoSPI {context} unit {unit!r}; '
             f'expected {expected_desc} ({sorted(allowed_units)}): {item}')
@@ -718,25 +598,6 @@ def normalize_gsdp_records(
     return pd.DataFrame(rows, columns=GSDP_COLUMNS, dtype=str)
 
 
-def _strip_dcid_prefix(value: str) -> str:
-    text = value.strip()
-    if text.startswith('dcid:'):
-        return text[5:]
-    if text.startswith('dcs:'):
-        return text[4:]
-    return text
-
-
-def end_year_to_fiscal_year(obs_date: str) -> str:
-    """Converts ending calendar year YYYY (e.g. '2026') to fiscal year '2025-26'."""
-    text = obs_date.strip()
-    if not text.isdigit() or len(text) != 4:
-        raise ValueError(
-            f'Expected 4-digit year observationDate, got {obs_date!r}')
-    end_year = int(text)
-    return f'{end_year - 1}-{str(end_year)[-2:]}'
-
-
 def crore_to_inr_str(value_str: str) -> str:
     """Scales a ₹ Crore string by 1e7 to exact INR without IEEE-754 float drift."""
     text = value_str.strip()
@@ -752,69 +613,6 @@ def crore_to_inr_str(value_str: str) -> str:
     if '.' in normalized:
         normalized = normalized.rstrip('0').rstrip('.')
     return normalized
-
-
-def load_dcid_to_place_name(places_csv: str) -> dict[str, str]:
-    """Loads canonical DCID -> state/UT name map (preferring first row per DCID)."""
-    df = pd.read_csv(places_csv, dtype=str, keep_default_na=False)
-    dcid_to_name: dict[str, str] = {}
-    for _, row in df.iterrows():
-        name = row['place_name'].strip()
-        dcid = _strip_dcid_prefix(row['dcid'])
-        if not name or not dcid:
-            continue
-        if dcid not in dcid_to_name:
-            dcid_to_name[dcid] = name
-    return dcid_to_name
-
-
-def load_place_name_canonicalizer(places_csv: str) -> dict[str, str]:
-    """Maps every place_name alias in places_csv to its DCID's canonical name.
-
-    Ensures live API state names that use an alias (for example,
-    'Dadra & Nagar Haveli & Daman & Diu' or 'Jammu & Kashmir-UT*') resolve to
-    the same canonical name returned by load_dcid_to_place_name() before
-    merge_records(), preventing duplicate rows for the same DCID.
-    """
-    df = pd.read_csv(places_csv, dtype=str, keep_default_na=False)
-    dcid_to_canonical: dict[str, str] = {}
-    name_to_canonical: dict[str, str] = {}
-    for _, row in df.iterrows():
-        name = row['place_name'].strip()
-        dcid = _strip_dcid_prefix(row['dcid'])
-        if not name or not dcid:
-            continue
-        canonical = dcid_to_canonical.setdefault(dcid, name)
-        name_to_canonical[name] = canonical
-    return name_to_canonical
-
-
-def _resolve_gva_statvar(statvar: str, method: str) -> tuple[str, str]:
-    """Maps a legacy GVA StatVar DCID and measurementMethod to (price_col, industry)."""
-    sv = _strip_dcid_prefix(statvar)
-    if sv in _GVA_STATVAR_BASE_MAP:
-        return _GVA_STATVAR_BASE_MAP[sv]
-    if sv == 'Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService':
-        industry = ('Financial, Real Estate & Professional Services'
-                    if method in HEADLINE_METHODS else 'Financial Services')
-        return ('current_price', industry)
-    if sv == 'RealValue_Amount_EconomicActivity_GrossValueAdded_FinanceService':
-        industry = ('Financial, Real Estate & Professional Services'
-                    if method in HEADLINE_METHODS else 'Financial Services')
-        return ('constant_price', industry)
-    if sv == 'Nominal_Amount_EconomicActivity_GrossValueAdded_PublicAdministrationAndDefenceOrMOSPIOtherService':
-        industry = ('Public Administration, Defence & Other Services'
-                    if method in HEADLINE_METHODS else
-                    'Public Administration and Defence')
-        return ('current_price', industry)
-    if sv == 'RealValue_Amount_EconomicActivity_GrossValueAdded_PublicAdministrationAndDefenceOrMOSPIOtherService':
-        industry = ('Public Administration, Defence & Other Services'
-                    if method in HEADLINE_METHODS else
-                    'Public Administration and Defence')
-        return ('constant_price', industry)
-    raise ValueError(
-        f'Unrecognized GVA StatVar {statvar!r} for measurementMethod {method!r}'
-    )
 
 
 def _get_gcs_client() -> storage.Client:
@@ -843,184 +641,15 @@ def _read_csv_if_exists(path: str) -> pd.DataFrame | None:
     return pd.read_csv(path, dtype=str, keep_default_na=False)
 
 
-def _read_first_existing_csv(source_dir: str,
-                             candidates: tuple[str, ...]) -> pd.DataFrame:
-    """Reads the first existing candidate CSV from a GCS or local directory."""
-    base = source_dir.rstrip('/')
-    for name in candidates:
-        path = f'{base}/{name}'
-        df = _read_csv_if_exists(path)
-        if df is not None:
-            logging.info('Loaded legacy baseline CSV %s (%d rows)', path,
-                         len(df))
-            return df
-    raise FileNotFoundError(
-        f'None of {candidates} found in baseline directory {source_dir}')
-
-
-def convert_gdp_prod_dfs(dfs: list[pd.DataFrame]) -> pd.DataFrame:
-    """Converts legacy prod GDP_ANNUAL + GDP_India_FirstAdvanced CSVs to tidy schema."""
-    by_key: dict[tuple[str, str], dict[str, str]] = {}
-    for df in dfs:
-        for _, row in df.iterrows():
-            method = _strip_dcid_prefix(row['measurementMethod'])
-            if method not in METHOD_TO_REVISION:
-                raise ValueError(f'Unknown GDP measurementMethod: {method!r}')
-            revision = METHOD_TO_REVISION[method]
-            fy = end_year_to_fiscal_year(row['observationDate'])
-            sv = _strip_dcid_prefix(row['variableMeasured'])
-            if sv == 'Amount_EconomicActivity_GrossDomesticProduction_Nominal':
-                price_col = 'current_price'
-            elif sv == 'Amount_EconomicActivity_GrossDomesticProduction_RealValue':
-                price_col = 'constant_price'
-            else:
-                raise ValueError(f'Unknown GDP StatVar: {sv!r}')
-
-            key = (fy, revision)
-            rec = by_key.setdefault(
-                key, {
-                    'base_year': BASE_YEAR_2011_12,
-                    'series': SERIES_CURRENT,
-                    'year': fy,
-                    'indicator': 'Gross Domestic Product',
-                    'frequency': 'Annual',
-                    'revision': revision,
-                    'current_price': '',
-                    'constant_price': '',
-                    'unit': 'INR',
-                })
-            rec[price_col] = _clean_numeric_str(row['value'])
-
-    rows = [by_key[k] for k in sorted(by_key, reverse=True)]
-    return pd.DataFrame(rows, columns=GDP_COLUMNS, dtype=str)
-
-
-def convert_gva_prod_dfs(
-    dfs: list[pd.DataFrame],) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Converts legacy prod GVA CSVs into (standard_gva_df, third_revised_gva_df)."""
-    standard_by_key: dict[tuple[str, str, str], dict[str, str]] = {}
-    third_by_key: dict[tuple[str, str, str], dict[str, str]] = {}
-
-    for df in dfs:
-        for _, row in df.iterrows():
-            method = _strip_dcid_prefix(row['measurementMethod'])
-            if method not in METHOD_TO_REVISION:
-                raise ValueError(f'Unknown GVA measurementMethod: {method!r}')
-            revision = METHOD_TO_REVISION[method]
-            fy = end_year_to_fiscal_year(row['observationDate'])
-            price_col, industry = _resolve_gva_statvar(row['variableMeasured'],
-                                                       method)
-            target = (third_by_key if method == 'MOSPIThirdRevisedEstimates'
-                      else standard_by_key)
-            key = (fy, revision, industry)
-            rec = target.setdefault(
-                key, {
-                    'base_year': BASE_YEAR_2011_12,
-                    'series': SERIES_CURRENT,
-                    'year': fy,
-                    'indicator': 'Gross Value Added',
-                    'frequency': 'Annual',
-                    'revision': revision,
-                    'industry': industry,
-                    'current_price': '',
-                    'constant_price': '',
-                    'unit': 'INR',
-                })
-            rec[price_col] = _clean_numeric_str(row['value'])
-
-    std_rows = [
-        standard_by_key[k] for k in sorted(standard_by_key, reverse=True)
-    ]
-    third_rows = [third_by_key[k] for k in sorted(third_by_key, reverse=True)]
-    return (
-        pd.DataFrame(std_rows, columns=GVA_COLUMNS, dtype=str),
-        pd.DataFrame(third_rows, columns=GVA_COLUMNS, dtype=str),
-    )
-
-
-def repair_gsdp_constant_ladakh_bug(df: pd.DataFrame) -> pd.DataFrame:
-    """Repairs Puducherry rows misattributed to Ladakh in legacy GSDP_CONSTANT.csv.
-
-    In the 2026-02-02 manual export, an empty Ladakh row immediately preceded
-    Puducherry, causing all 27 constant-price observations for Puducherry
-    (wikidataId/Q66743) to be emitted under Ladakh (wikidataId/Q200667) while
-    Puducherry had zero constant-price rows.
-    """
-    fixed = df.copy()
-    places = {_strip_dcid_prefix(p) for p in fixed['observationAbout']}
-    if PUDUCHERRY_DCID not in places and LADAKH_DCID in places:
-        mask = fixed['observationAbout'].map(_strip_dcid_prefix) == LADAKH_DCID
-        repaired_count = int(mask.sum())
-        logging.warning(
-            'Repairing GSDP_CONSTANT.csv Ladakh/Puducherry bug: reassigning '
-            '%d rows from %s to %s', repaired_count, LADAKH_DCID,
-            PUDUCHERRY_DCID)
-        fixed.loc[mask, 'observationAbout'] = PUDUCHERRY_DCID
-    return fixed
-
-
-def convert_gsdp_prod_dfs(
-    gsdp_constant_df: pd.DataFrame,
-    gsdp_current_df: pd.DataFrame,
-    dcid_to_place: dict[str, str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Converts legacy prod GSDP_CONSTANT + GSDP_CURRENT CSVs into tidy GSDP + Growth."""
-    fixed_constant_df = repair_gsdp_constant_ladakh_bug(gsdp_constant_df)
-    gsdp_by_key: dict[tuple[str, str], dict[str, str]] = {}
-    growth_by_key: dict[tuple[str, str], dict[str, str]] = {}
-
-    for df in (fixed_constant_df, gsdp_current_df):
-        for _, row in df.iterrows():
-            place_dcid = _strip_dcid_prefix(row['observationAbout'])
-            if place_dcid not in dcid_to_place:
-                raise ValueError(
-                    f'Unmapped GSDP observationAbout DCID: {place_dcid!r}')
-            state_name = dcid_to_place[place_dcid]
-            fy = end_year_to_fiscal_year(row['observationDate'])
-            sv = _strip_dcid_prefix(row['variableMeasured'])
-
-            if sv == 'Amount_EconomicActivity_GrossDomesticProduction_Nominal':
-                target, price_col, val = (gsdp_by_key, 'current_price',
-                                          _clean_numeric_str(row['value']))
-                indicator, unit = 'Gross State Domestic Product', 'INR'
-            elif sv == 'Amount_EconomicActivity_GrossDomesticProduction_RealValue':
-                target, price_col, val = (gsdp_by_key, 'constant_price',
-                                          _clean_numeric_str(row['value']))
-                indicator, unit = 'Gross State Domestic Product', 'INR'
-            elif sv == 'Nominal_GrowthRate_Amount_EconomicActivity_GrossDomesticProduction':
-                target, price_col, val = (growth_by_key, 'current_price',
-                                          _clean_numeric_str(row['value']))
-                indicator, unit = 'GSDP Growth Rate', '%'
-            elif sv == 'RealValue_GrowthRate_Amount_EconomicActivity_GrossDomesticProduction':
-                target, price_col, val = (growth_by_key, 'constant_price',
-                                          _clean_numeric_str(row['value']))
-                indicator, unit = 'GSDP Growth Rate', '%'
-            else:
-                raise ValueError(f'Unknown GSDP StatVar: {sv!r}')
-
-            key = (fy, state_name)
-            rec = target.setdefault(
-                key, {
-                    'base_year': BASE_YEAR_2011_12,
-                    'series': SERIES_CURRENT,
-                    'year': fy,
-                    'indicator': indicator,
-                    'frequency': 'Annual',
-                    'state': state_name,
-                    'current_price': '',
-                    'constant_price': '',
-                    'unit': unit,
-                })
-            rec[price_col] = val
-
-    gsdp_rows = [gsdp_by_key[k] for k in sorted(gsdp_by_key, reverse=True)]
-    growth_rows = [
-        growth_by_key[k] for k in sorted(growth_by_key, reverse=True)
-    ]
-    return (
-        pd.DataFrame(gsdp_rows, columns=GSDP_COLUMNS, dtype=str),
-        pd.DataFrame(growth_rows, columns=GSDP_COLUMNS, dtype=str),
-    )
+# Re-exported legacy baseline & merge helpers (defined in baseline_merge.py).
+end_year_to_fiscal_year = baseline_merge.end_year_to_fiscal_year
+load_dcid_to_place_name = baseline_merge.load_dcid_to_place_name
+load_place_name_canonicalizer = baseline_merge.load_place_name_canonicalizer
+convert_gdp_prod_dfs = baseline_merge.convert_gdp_prod_dfs
+convert_gva_prod_dfs = baseline_merge.convert_gva_prod_dfs
+repair_gsdp_constant_ladakh_bug = baseline_merge.repair_gsdp_constant_ladakh_bug
+convert_gsdp_prod_dfs = baseline_merge.convert_gsdp_prod_dfs
+merge_records = baseline_merge.merge_records
 
 
 def load_legacy_baselines(
@@ -1028,162 +657,17 @@ def load_legacy_baselines(
     places_csv: str = DEFAULT_PLACES_CSV,
 ) -> dict[str, pd.DataFrame]:
     """Loads the 9 unmodified 20260202 legacy CSVs from GCS or local disk."""
-    dcid_to_place = load_dcid_to_place_name(places_csv)
-    gdp_dfs = [
-        _read_first_existing_csv(baseline_dir, ('GDP_ANNUAL.csv',)),
-        _read_first_existing_csv(baseline_dir,
-                                 ('GDP_India_FirstAdvanced.csv',)),
-    ]
-    gva_dfs = [
-        _read_first_existing_csv(
-            baseline_dir,
-            ('GVA_FristAdvanceEstimates_output.csv',
-             'GVA_FirstAdvanceEstimates_output.csv'),
-        ),
-        _read_first_existing_csv(
-            baseline_dir,
-            ('GVA_AdvancedEstimates_output.csv',
-             'GVA_SecondAdvanceEstimates_output.csv'),
-        ),
-        _read_first_existing_csv(baseline_dir,
-                                 ('GVA_ProvisionalEstimates_output.csv',)),
-        _read_first_existing_csv(baseline_dir,
-                                 ('GVA_SecondRevisedEstimates_output.csv',)),
-        _read_first_existing_csv(baseline_dir,
-                                 ('GVA_ThirdRevisedEstimates_output.csv',)),
-    ]
-    gsdp_constant_df = _read_first_existing_csv(baseline_dir,
-                                                ('GSDP_CONSTANT.csv',))
-    gsdp_current_df = _read_first_existing_csv(baseline_dir,
-                                               ('GSDP_CURRENT.csv',))
-
-    gdp_df = convert_gdp_prod_dfs(gdp_dfs)
-    gva_df, gva_third_df = convert_gva_prod_dfs(gva_dfs)
-    gsdp_df, gsdp_growth_df = convert_gsdp_prod_dfs(gsdp_constant_df,
-                                                    gsdp_current_df,
-                                                    dcid_to_place)
-    return {
-        'india_nas_gdp.csv': gdp_df,
-        'india_nas_gva.csv': gva_df,
-        'india_nas_gva_third_revised.csv': gva_third_df,
-        'india_nas_gsdp.csv': gsdp_df,
-        'india_nas_gsdp_growth.csv': gsdp_growth_df,
-    }
-
-
-def _is_coarser_api_representation(
-    baseline_val: str,
-    live_val: str,
-    unit: str,
-) -> bool:
-    """Returns True if live_val is only a truncated/rounded form of baseline_val.
-
-    MoSPI's live REST API truncates monetary amounts to whole Crores (multiples
-    of 1e7 INR) and rounds percentage growth rates to 1 decimal place, whereas
-    the staged 2026-02-02 production baseline holds exact sub-Crore INR and
-    2-decimal percentages. Keeping the baseline value when live_val matches it
-    under API truncation or 1-decimal rounding preserves precision while still
-    accepting genuine upstream revisions.
-    """
-    try:
-        base_dec = Decimal(baseline_val)
-        live_dec = Decimal(live_val)
-    except InvalidOperation:
-        return False
-
-    if base_dec == live_dec:
-        return True
-
-    unit_norm = unit.strip().lower()
-    if unit_norm in ('inr', '₹ crore', 'crore'):
-        scale = CRORE_SCALE if unit_norm == 'inr' else Decimal('1')
-        base_crore = base_dec / scale
-        live_crore = live_dec / scale
-        if (live_crore == live_crore.to_integral_value() and
-                base_crore != base_crore.to_integral_value()):
-            candidates = {
-                base_crore.to_integral_value(rounding=ROUND_DOWN),
-                base_crore.to_integral_value(rounding=ROUND_HALF_UP),
-                base_crore.to_integral_value(rounding=ROUND_HALF_EVEN),
-            }
-            if live_crore in candidates:
-                return True
-        return False
-
-    if unit_norm in ('%', 'percent'):
-        tenth = Decimal('0.1')
-        live_1dp = live_dec.quantize(tenth, rounding=ROUND_HALF_UP)
-        base_1dp = base_dec.quantize(tenth, rounding=ROUND_HALF_UP)
-        if live_dec == live_1dp and base_dec != base_1dp:
-            # Covers ROUND_HALF_UP, ROUND_HALF_EVEN, and IEEE-754 half-tie
-            # rounding (for example 12.85 -> 12.9, 9.15 -> 9.1, -8.15 -> -8.1).
-            if abs(base_dec - live_dec) <= Decimal('0.05'):
-                return True
-        return False
-
-    return False
-
-
-def merge_records(
-    baseline_df: pd.DataFrame | None,
-    live_df: pd.DataFrame | None,
-    columns: list[str],
-    key_columns: list[str],
-) -> pd.DataFrame:
-    """Merges live MoSPI rows over baseline without losing keys or precision.
-
-    For each unique key tuple:
-      - Baseline rows absent from live_df (e.g. Assam, Haryana, Ladakh, Nagaland)
-        are preserved intact.
-      - Live non-empty values in current_price / constant_price update the
-        corresponding baseline cells unless the live value is merely a coarser
-        integer-Crore truncation/rounding or 1-decimal percentage rounding of
-        the higher-precision baseline value.
-      - Empty/null live cells never overwrite populated baseline values.
-      - Rows where both current_price and constant_price are empty are omitted.
-    """
-    merged_by_key: dict[tuple[str, ...], dict[str, str]] = {}
-
-    if baseline_df is not None and not baseline_df.empty:
-        for _, row in baseline_df[columns].iterrows():
-            rec = {col: _clean_str(row[col]) for col in columns}
-            for vcol in VALUE_COLUMNS:
-                rec[vcol] = _clean_numeric_str(rec[vcol])
-            key = tuple(rec[k] for k in key_columns)
-            merged_by_key[key] = rec
-
-    if live_df is not None and not live_df.empty:
-        for _, row in live_df[columns].iterrows():
-            rec = {col: _clean_str(row[col]) for col in columns}
-            for vcol in VALUE_COLUMNS:
-                rec[vcol] = _clean_numeric_str(rec[vcol])
-            key = tuple(rec[k] for k in key_columns)
-            if key not in merged_by_key:
-                merged_by_key[key] = rec
-            else:
-                existing = merged_by_key[key]
-                unit = existing.get('unit') or rec.get('unit', '')
-                for col in columns:
-                    if col in VALUE_COLUMNS:
-                        if rec[col]:
-                            if existing[col] and _is_coarser_api_representation(
-                                    existing[col], rec[col], unit):
-                                continue
-                            existing[col] = rec[col]
-                    elif rec[col]:
-                        existing[col] = rec[col]
-
-    final_rows = [
-        merged_by_key[k]
-        for k in sorted(merged_by_key, reverse=True)
-        if any(merged_by_key[k][vcol] for vcol in VALUE_COLUMNS)
-    ]
-    return pd.DataFrame(final_rows, columns=columns, dtype=str)
+    return baseline_merge.load_legacy_baselines(
+        baseline_dir,
+        places_csv=places_csv,
+        read_csv_fn=_read_csv_if_exists,
+    )
 
 
 def write_text_atomically(content: str,
                           output_file: str,
-                          prefix: str = '.nas_tmp_') -> None:
+                          prefix: str = '.nas_tmp_',
+                          suffix: str = '') -> None:
     """Writes UTF-8 text content atomically via temp file + os.replace."""
     output_dir = os.path.dirname(os.path.abspath(output_file))
     os.makedirs(output_dir, exist_ok=True)
@@ -1194,6 +678,7 @@ def write_text_atomically(content: str,
                                          newline='',
                                          dir=output_dir,
                                          prefix=prefix,
+                                         suffix=suffix,
                                          delete=False) as tmp_file:
             tmp_path = tmp_file.name
             tmp_file.write(content)
@@ -1207,27 +692,13 @@ def write_text_atomically(content: str,
 
 def write_csv_atomically(df: pd.DataFrame, output_file: str) -> None:
     """Writes DataFrame to output_file atomically via temp file + os.replace."""
-    output_dir = os.path.dirname(os.path.abspath(output_file))
-    os.makedirs(output_dir, exist_ok=True)
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w',
-                                         encoding='utf-8',
-                                         newline='',
-                                         dir=output_dir,
-                                         prefix='.nas_csv_tmp_',
-                                         suffix='.csv',
-                                         delete=False) as tmp_file:
-            tmp_path = tmp_file.name
-            df.to_csv(tmp_file, index=False)
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, output_file)
-        logging.info('Wrote %d merged rows atomically to %s', len(df),
-                     output_file)
-    except Exception:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
+    write_text_atomically(
+        df.to_csv(index=False),
+        output_file,
+        prefix='.nas_csv_tmp_',
+        suffix='.csv',
+    )
+    logging.info('Wrote %d merged rows atomically to %s', len(df), output_file)
 
 
 def _save_raw_json(raw_source_dir: str, filename: str, api_url: str,
