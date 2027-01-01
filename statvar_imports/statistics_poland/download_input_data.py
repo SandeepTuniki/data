@@ -2,6 +2,7 @@ from datetime import datetime
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import io
+import itertools
 import logging
 import os
 import re
@@ -80,6 +81,8 @@ LOC_STEMS = {
     'in urban areas': ['miast'],
     'in rural areas': ['wsi', 'wieś'],
 }
+_ALL_SEX_STEMS = ('męż', 'kob')
+_ALL_LOC_STEMS = ('miast', 'wsi', 'wieś')
 
 # AGE STEMS
 AGE_STEMS = {
@@ -130,10 +133,12 @@ def _fetch_secret_api_key(secret_resource=None):
 
 def get_request_headers(api_key=None, use_secret_manager=True):
     """Builds outbound HTTP headers at call time, stripping whitespace."""
-    raw_key = os.environ.get("BDL_API_KEY") if api_key is None else api_key
-    cleaned_key = str(raw_key).strip() if raw_key is not None else ""
-    if not cleaned_key and api_key is None and use_secret_manager:
-        cleaned_key = str(_fetch_secret_api_key() or "").strip()
+    if api_key is not None:
+        cleaned_key = str(api_key).strip()
+    else:
+        cleaned_key = os.environ.get("BDL_API_KEY", "").strip()
+        if not cleaned_key and use_secret_manager:
+            cleaned_key = str(_fetch_secret_api_key() or "").strip()
     if cleaned_key:
         redaction.register_secrets(cleaned_key)
         return {'X-ClientId': cleaned_key}
@@ -143,10 +148,8 @@ def get_request_headers(api_key=None, use_secret_manager=True):
 def build_canonical_template(reference_year="2024"):
     """Constructs the canonical 17-region x 108-column MultiIndex template."""
     index = pd.MultiIndex.from_tuples(CANONICAL_REGIONS, names=['Code', 'Name'])
-    col_tuples = [(age, sex, loc, str(reference_year))
-                  for age in CANONICAL_AGES
-                  for sex in CANONICAL_SEXES
-                  for loc in CANONICAL_LOCATIONS]
+    col_tuples = itertools.product(CANONICAL_AGES, CANONICAL_SEXES,
+                                   CANONICAL_LOCATIONS, [str(reference_year)])
     columns = pd.MultiIndex.from_tuples(
         col_tuples, names=['Age', 'Sex', 'Location', 'Year'])
     return pd.DataFrame(index=index, columns=columns, dtype=float)
@@ -215,10 +218,12 @@ def map_units_to_regions(units, region_map):
         if api_name == "POLSKA":
             api_name = "POLAND"
 
-        matched_code = region_map.get(api_name)
-        matched_name = api_name if matched_code is not None else None
-
-        if matched_code is None:
+        if api_name in region_map:
+            matched_code = region_map[api_name]
+            matched_name = api_name
+        else:
+            matched_code = None
+            matched_name = None
             for t_name, t_code in sorted_candidates:
                 pattern = rf'(?<![A-ZĄĆĘŁŃÓŚŹŻ-]){re.escape(t_name)}(?![A-ZĄĆĘŁŃÓŚŹŻ-])'
                 if re.search(pattern, api_name):
@@ -418,21 +423,24 @@ def make_request(session,
     return None
 
 
-def fetch_variables(session, headers=None):
-    """Fetches all variables for Subject P3447 with retries."""
-    logging.info(f"Downloading variable list for Subject {SUBJECT_ID}...")
-    req_headers = get_request_headers() if headers is None else headers
-    v_map = {}
+def _iter_paginated_results(session,
+                            url,
+                            headers,
+                            base_params,
+                            error_fmt,
+                            page_delay=0.0):
+    """Yields (page, results) tuples across all pages of a BDL API endpoint."""
     page = 0
-
     while True:
-        url = (
-            f"{API_BASE_URL}/variables?subject-id={SUBJECT_ID}&page-size=100&lang=pl&page={page}"
-        )
-        resp = make_request(session, url, headers=req_headers, timeout=60)
+        params = [*base_params, ('page', str(page))]
+        resp = make_request(session,
+                            url,
+                            headers=headers,
+                            params=params,
+                            timeout=60)
         if resp is None or resp.status_code != 200:
             status = resp.status_code if resp is not None else "None"
-            error_msg = f"Metadata page {page} failed with status {status}"
+            error_msg = error_fmt.format(page=page, status=status)
             logging.error(error_msg)
             raise RuntimeError(error_msg)
 
@@ -441,17 +449,41 @@ def fetch_variables(session, headers=None):
         if not results:
             break
 
+        yield page, results
+
+        if len(results) < 100 and not (data.get('links') or {}).get('next'):
+            break
+        if page_delay:
+            time.sleep(page_delay)
+        page += 1
+
+
+def fetch_variables(session, headers=None):
+    """Fetches all variables for Subject P3447 with retries."""
+    logging.info(f"Downloading variable list for Subject {SUBJECT_ID}...")
+    req_headers = get_request_headers() if headers is None else headers
+    v_map = {}
+    url = f"{API_BASE_URL}/variables"
+    base_params = [
+        ('subject-id', SUBJECT_ID),
+        ('page-size', '100'),
+        ('lang', 'pl'),
+    ]
+
+    for _, results in _iter_paginated_results(
+            session,
+            url,
+            req_headers,
+            base_params,
+            "Metadata page {page} failed with status {status}",
+            page_delay=REQUEST_DELAY_SECS,
+    ):
         for item in results:
             full_name_parts = [
                 str(v) for k, v in item.items() if k.startswith('n') and v
             ]
             full_name = " ".join(full_name_parts).lower()
             v_map[str(item['id'])] = full_name
-
-        if len(results) < 100 and not (data.get('links') or {}).get('next'):
-            break
-        time.sleep(REQUEST_DELAY_SECS)
-        page += 1
 
     time.sleep(REQUEST_DELAY_SECS)
     logging.info(f"Indexed {len(v_map)} variables.")
@@ -463,34 +495,22 @@ def fetch_units(session, headers=None):
     logging.info("Downloading level 0 and level 2 territorial units...")
     req_headers = get_request_headers() if headers is None else headers
     units = []
-    page = 0
+    url = f"{API_BASE_URL}/units"
+    base_params = [
+        ('level', '0'),
+        ('level', '2'),
+        ('lang', 'pl'),
+        ('page-size', '100'),
+        ('format', 'json'),
+    ]
 
-    while True:
-        url = f"{API_BASE_URL}/units"
-        params = [
-            ('level', '0'),
-            ('level', '2'),
-            ('lang', 'pl'),
-            ('page-size', '100'),
-            ('format', 'json'),
-            ('page', str(page)),
-        ]
-        resp = make_request(session,
-                            url,
-                            headers=req_headers,
-                            params=params,
-                            timeout=60)
-        if resp is None or resp.status_code != 200:
-            status = resp.status_code if resp is not None else "None"
-            error_msg = f"Units page {page} failed with status {status}"
-            logging.error(error_msg)
-            raise RuntimeError(error_msg)
-
-        data = resp.json()
-        results = data.get('results', [])
-        if not results:
-            break
-
+    for page, results in _iter_paginated_results(
+            session,
+            url,
+            req_headers,
+            base_params,
+            "Units page {page} failed with status {status}",
+    ):
         for item in results:
             name_key = next((k for k in ['name', 'n', 'unitName'] if k in item),
                             None)
@@ -499,10 +519,6 @@ def fetch_units(session, headers=None):
                 logging.error(error_msg)
                 raise RuntimeError(error_msg)
             units.append((str(item['id']), str(item[name_key])))
-
-        if len(results) < 100 and not (data.get('links') or {}).get('next'):
-            break
-        page += 1
 
     logging.info(f"Indexed {len(units)} territorial units.")
     return units
@@ -518,31 +534,20 @@ def fetch_unit_batch_records(session,
                              headers=None):
     """Fetches all pages for a single unit/variable batch and verifies completeness."""
     api_url = f"{API_BASE_URL}/data/by-unit/{unit_id}"
+    base_params = ([
+        ('page-size', '100'),
+        ('format', 'json'),
+    ] + [('var-id', vid) for vid in batch] + list(year_params))
     returned_vids = set()
     records = []
-    page = 0
 
-    while True:
-        params = ([
-            ('page-size', '100'),
-            ('format', 'json'),
-            ('page', str(page)),
-        ] + [('var-id', vid) for vid in batch] + year_params)
-        resp = make_request(session,
-                            api_url,
-                            headers=headers,
-                            params=params,
-                            timeout=60)
-        if resp is None or resp.status_code != 200:
-            status = resp.status_code if resp is not None else "None"
-            error_msg = (
-                f"Download failed with status {status} for unit {unit_id} (page {page})"
-            )
-            logging.error(error_msg)
-            raise RuntimeError(error_msg)
-
-        data = resp.json()
-        results = data.get('results', [])
+    for _, results in _iter_paginated_results(
+            session,
+            api_url,
+            headers,
+            base_params,
+            f"Download failed with status {{status}} for unit {unit_id} (page {{page}})",
+    ):
         for item in results:
             vid = str(item.get('id', ''))
             returned_vids.add(vid)
@@ -564,13 +569,6 @@ def fetch_unit_batch_records(session,
                     'Location': loc,
                 })
 
-        has_next = bool((data.get('links') or {}).get('next'))
-        if not has_next and len(results) < 100:
-            break
-        if not results:
-            break
-        page += 1
-
     missing_vids = set(batch) - returned_vids
     if missing_vids:
         error_msg = (
@@ -580,6 +578,13 @@ def fetch_unit_batch_records(session,
         raise RuntimeError(error_msg)
 
     return records
+
+
+def _matches_dimension_stems(text, required_stems, excluded_stems):
+    """Returns whether text matches required stems, or lacks all excluded stems."""
+    if required_stems:
+        return any(stem in text for stem in required_stems)
+    return not any(stem in text for stem in excluded_stems)
 
 
 def download_and_process():
@@ -628,20 +633,10 @@ def download_and_process():
             name_no_space = vname.replace(" ", "")
             if not re.search(age_pattern, name_no_space):
                 continue
-
-            if sex_stems:
-                if not any(s in vname for s in sex_stems):
-                    continue
-            else:
-                if 'męż' in vname or 'kob' in vname:
-                    continue
-
-            if loc_stems:
-                if not any(s in vname for s in loc_stems):
-                    continue
-            else:
-                if 'miast' in vname or 'wsi' in vname or 'wieś' in vname:
-                    continue
+            if not _matches_dimension_stems(vname, sex_stems, _ALL_SEX_STEMS):
+                continue
+            if not _matches_dimension_stems(vname, loc_stems, _ALL_LOC_STEMS):
+                continue
 
             var_id = str(vid)
             break
@@ -697,7 +692,7 @@ def download_and_process():
         raise ValueError("No data collected during the download loop.")
 
     full_df = pd.DataFrame(master_data)
-    downloaded_years = {str(y) for y in full_df['Year'].unique()}
+    downloaded_years = set(full_df['Year'].astype(str).unique())
     unmapped_years = sorted(downloaded_years - supported_years)
     if unmapped_years:
         error_msg = (f"Downloaded year(s) {unmapped_years} are not mapped in "
@@ -768,8 +763,8 @@ def download_and_process():
     for existing_name in os.listdir(OUTPUT_DIR):
         if not existing_name.startswith("StatisticsPoland_input_"):
             continue
-        if (existing_name.endswith(".csv") and existing_name
-                not in written_filenames) or existing_name.endswith(".csv.tmp"):
+        if (existing_name.endswith((".csv", ".csv.tmp")) and
+                existing_name not in written_filenames):
             stale_path = os.path.join(OUTPUT_DIR, existing_name)
             os.remove(stale_path)
             logging.info(f"Removed stale input file: {stale_path}")
