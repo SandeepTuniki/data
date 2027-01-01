@@ -22,11 +22,12 @@ and writes all 23 wide-format CSVs into `input_files/`.
 
 import collections
 import csv
+from dataclasses import dataclass
 import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from absl import app
 from absl import flags
@@ -85,6 +86,18 @@ SUBNATIONAL_CKM_API_URL = (
 REQUEST_SLEEP_SECONDS = 1.2
 
 
+def _decode_json_response(content_bytes: Any,
+                          empty_error: str) -> Dict[str, Any]:
+    """Validates and decodes a JSON payload returned by download_util.request_url."""
+    if not content_bytes:
+        raise RuntimeError(empty_error)
+    if isinstance(content_bytes, dict):
+        return content_bytes
+    text = (content_bytes.decode("utf-8-sig") if isinstance(
+        content_bytes, bytes) else str(content_bytes))
+    return json.loads(text)
+
+
 def fetch_metadata(api_url: str) -> Dict[str, Any]:
     """Fetches PxWeb table metadata from the SCB API endpoint using download_util."""
     logging.info("Fetching SCB metadata from %s", api_url)
@@ -96,13 +109,8 @@ def fetch_metadata(api_url: str) -> Dict[str, Any]:
         retries=5,
         retry_secs=5,
     )
-    if not content_bytes:
-        raise RuntimeError(f"Empty metadata response from SCB API: {api_url}")
-    if isinstance(content_bytes, dict):
-        return content_bytes
-    text = (content_bytes.decode("utf-8-sig") if isinstance(
-        content_bytes, bytes) else str(content_bytes))
-    return json.loads(text)
+    return _decode_json_response(
+        content_bytes, f"Empty metadata response from SCB API: {api_url}")
 
 
 def query_scb_chunk(
@@ -132,13 +140,9 @@ def query_scb_chunk(
         retries=5,
         retry_secs=5,
     )
-    if not content_bytes:
-        raise RuntimeError(f"Failed to download SCB POST chunk from {api_url}")
-    if isinstance(content_bytes, dict):
-        return content_bytes.get("data", [])
-    text = (content_bytes.decode("utf-8-sig") if isinstance(
-        content_bytes, bytes) else str(content_bytes))
-    return json.loads(text).get("data", [])
+    return _decode_json_response(
+        content_bytes,
+        f"Failed to download SCB POST chunk from {api_url}").get("data", [])
 
 
 def _parse_int_value(raw_val: Any) -> int:
@@ -157,17 +161,9 @@ def _parse_int_value(raw_val: Any) -> int:
 def _age_to_bracket(age_code: str, max_open_age: int) -> Optional[str]:
     """Maps a single-year SCB age code ('0'..'110+' or '100+1') to its 10-year age bracket label."""
     code = age_code.strip()
-    if code == "100+1":
-        digits = "100"
-    elif "+" in code:
-        prefix, suffix = code.split("+", 1)
-        if suffix or not prefix.isdigit():
-            return None
-        digits = prefix
-    else:
-        if not code.isdigit():
-            return None
-        digits = code
+    digits = "100" if code == "100+1" else code.removesuffix("+")
+    if not digits.isdigit():
+        return None
     age = int(digits)
     if age < 5:
         return "0-4 år"
@@ -240,122 +236,138 @@ def _build_sheet(
     ]
 
 
+@dataclass(frozen=True, slots=True)
+class _AgePlan:
+    """Resolved SCB age codes and bracket mappings for one table query."""
+
+    single_ages: Tuple[str, ...]
+    code_to_bracket: Mapping[str, str]
+    brackets: Tuple[str, ...]
+    tot_age: Optional[str]
+    query_ages: Tuple[str, ...]
+
+
+def _fetch_var_map(api_url: str) -> Dict[str, Dict[str, Any]]:
+    """Fetches SCB table metadata and indexes variables by their code."""
+    meta = fetch_metadata(api_url)
+    return {v["code"]: v for v in meta.get("variables", [])}
+
+
+def _select_years(tid_values: Sequence[str],
+                  min_year: int,
+                  end_year: Optional[int],
+                  year_cap: Optional[int] = None) -> List[str]:
+    """Filters and sorts numeric SCB year strings within [min_year, max_year]."""
+    bounds = [b for b in (end_year, year_cap) if b is not None]
+    max_year = min(bounds) if bounds else None
+    return sorted(
+        (y for y in tid_values if y.isdigit() and int(y) >= min_year and
+         (max_year is None or int(y) <= max_year)),
+        key=int)
+
+
+def _extract_sex_items(
+    var_map: Mapping[str, Dict[str, Any]]
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Extracts (code, label) pairs and code list for sex codes '1' and '2'."""
+    kon = var_map["Kon"]
+    sex_items = [
+        (c, t.strip())
+        for c, t in zip(kon["values"], kon.get("valueTexts", kon["values"]))
+        if c in ("1", "2")
+    ]
+    return sex_items, [c for c, _ in sex_items]
+
+
+def _build_age_plan(available_ages: Sequence[str], max_open_age: int,
+                    tot_candidates: Sequence[str]) -> _AgePlan:
+    """Builds single-year age mappings, ordered brackets, and query codes for a table."""
+    single_ages: List[str] = []
+    code_to_bracket: Dict[str, str] = {}
+    for age_code in available_ages:
+        bracket = _age_to_bracket(age_code, max_open_age=max_open_age)
+        if bracket is not None:
+            single_ages.append(age_code)
+            code_to_bracket[age_code] = bracket
+
+    tot_age = next((c for c in tot_candidates if c in available_ages), None)
+    query_ages = tuple(single_ages) + ((tot_age,) if tot_age else ())
+    return _AgePlan(single_ages=tuple(single_ages),
+                    code_to_bracket=code_to_bracket,
+                    brackets=tuple(dict.fromkeys(code_to_bracket.values())),
+                    tot_age=tot_age,
+                    query_ages=query_ages)
+
+
+def _fetch_national_period(api_url: str, years: Sequence[str],
+                           age_plan: _AgePlan, all_sexes: Sequence[str],
+                           contents_code: str,
+                           bracket_sex_year: Dict[Tuple[str, str, str], int],
+                           total_sex_year: Dict[Tuple[str, str], int]) -> None:
+    """Fetches and accumulates national population counts in 60-year chunks."""
+    for i in range(0, len(years), 60):
+        data = query_scb_chunk(api_url, [("Alder", age_plan.query_ages),
+                                         ("Kon", all_sexes),
+                                         ("ContentsCode", [contents_code]),
+                                         ("Tid", years[i:i + 60])])
+        for row in data:
+            age_code, sex_code, year = row["key"][:3]
+            val = _parse_int_value(row["values"][0])
+            if age_plan.tot_age is not None and age_code == age_plan.tot_age:
+                total_sex_year[(sex_code, year)] += val
+                continue
+            bracket = age_plan.code_to_bracket.get(age_code)
+            if bracket is None:
+                continue
+            bracket_sex_year[(bracket, sex_code, year)] += val
+            if age_plan.tot_age is None:
+                total_sex_year[(sex_code, year)] += val
+
+
 def download_and_write_national_files(
     output_dir: str,
     start_year: int = 1860,
     end_year: Optional[int] = None,
 ) -> List[str]:
     """Downloads National population (1860-2024 from BefolkningR1860N and 2025+ from BefolkningR1860NCKM) and writes 4 CSVs."""
-    meta = fetch_metadata(NATIONAL_API_URL)
-    var_map = {v["code"]: v for v in meta.get("variables", [])}
-
-    hist_years = sorted(
-        (y for y in var_map["Tid"]["values"]
-         if y.isdigit() and int(y) >= start_year and int(y) <= 2024 and
-         (end_year is None or int(y) <= end_year)),
-        key=int,
-    )
-    sex_items = [(c, t.strip()) for c, t in zip(
-        var_map["Kon"]["values"],
-        var_map["Kon"].get("valueTexts", var_map["Kon"]["values"]),
-    ) if c in ("1", "2")]
-    all_sexes = [c for c, _ in sex_items]
+    var_map = _fetch_var_map(NATIONAL_API_URL)
+    hist_years = _select_years(var_map["Tid"]["values"],
+                               start_year,
+                               end_year,
+                               year_cap=2024)
+    sex_items, all_sexes = _extract_sex_items(var_map)
     contents_code = var_map["ContentsCode"]["values"][0]
-
-    available_hist_ages = var_map["Alder"]["values"]
-    hist_single_ages: List[str] = []
-    age_code_to_bracket: Dict[str, str] = {}
-    age_brackets: List[str] = []
-    for age_code in available_hist_ages:
-        bracket = _age_to_bracket(age_code, max_open_age=105)
-        if bracket is not None:
-            hist_single_ages.append(age_code)
-            age_code_to_bracket[age_code] = bracket
-            if bracket not in age_brackets:
-                age_brackets.append(bracket)
-
-    hist_tot_age = "tot" if "tot" in available_hist_ages else None
-    hist_query_ages = (hist_single_ages +
-                       [hist_tot_age] if hist_tot_age else hist_single_ages)
+    hist_age_plan = _build_age_plan(var_map["Alder"]["values"],
+                                    max_open_age=105,
+                                    tot_candidates=("tot",))
+    age_brackets = list(hist_age_plan.brackets)
 
     bracket_sex_year: Dict[Tuple[str, str, str],
                            int] = collections.defaultdict(int)
     total_sex_year: Dict[Tuple[str, str], int] = collections.defaultdict(int)
 
-    for i in range(0, len(hist_years), 60):
-        year_chunk = hist_years[i:i + 60]
-        data = query_scb_chunk(
-            NATIONAL_API_URL,
-            [
-                ("Alder", hist_query_ages),
-                ("Kon", all_sexes),
-                ("ContentsCode", [contents_code]),
-                ("Tid", year_chunk),
-            ],
-        )
-        for row in data:
-            age_code, sex_code, year = row["key"][:3]
-            val = _parse_int_value(row["values"][0])
-            if hist_tot_age and age_code == hist_tot_age:
-                total_sex_year[(sex_code, year)] += val
-            else:
-                bracket = age_code_to_bracket.get(age_code)
-                if bracket is not None:
-                    bracket_sex_year[(bracket, sex_code, year)] += val
-                    if not hist_tot_age:
-                        total_sex_year[(sex_code, year)] += val
+    _fetch_national_period(NATIONAL_API_URL, hist_years, hist_age_plan,
+                           all_sexes, contents_code, bracket_sex_year,
+                           total_sex_year)
 
     # Discover and fetch 2025+ years from BefolkningR1860NCKM
     ckm_years: List[str] = []
     if end_year is None or end_year >= 2025:
-        meta_ckm = fetch_metadata(NATIONAL_CKM_API_URL)
-        var_ckm = {v["code"]: v for v in meta_ckm.get("variables", [])}
-        ckm_years = sorted(
-            (y for y in var_ckm.get("Tid", {}).get("values", [])
-             if y.isdigit() and int(y) >= max(start_year, 2025) and
-             y not in hist_years and (end_year is None or int(y) <= end_year)),
-            key=int,
-        )
+        var_ckm = _fetch_var_map(NATIONAL_CKM_API_URL)
+        ckm_years = _select_years(
+            var_ckm.get("Tid", {}).get("values", []), max(start_year, 2025),
+            end_year)
         if ckm_years:
             ckm_contents = var_ckm["ContentsCode"]["values"][0]
-            available_ckm_ages = var_ckm["Alder"]["values"]
-            ckm_single_ages: List[str] = []
-            ckm_age_to_bracket: Dict[str, str] = {}
-            for age_code in available_ckm_ages:
-                # In CKM tables, ages go up to 99 + '100+1' (mapped to 95-104 år)
-                bracket = _age_to_bracket(age_code, max_open_age=105)
-                if bracket is not None:
-                    ckm_single_ages.append(age_code)
-                    ckm_age_to_bracket[age_code] = bracket
-                    if bracket not in age_brackets:
-                        age_brackets.append(bracket)
-            ckm_tot_age = ("TotSA" if "TotSA" in available_ckm_ages else
-                           ("tot" if "tot" in available_ckm_ages else None))
-            ckm_query_ages = (ckm_single_ages +
-                              [ckm_tot_age] if ckm_tot_age else ckm_single_ages)
-
-            for i in range(0, len(ckm_years), 60):
-                year_chunk = ckm_years[i:i + 60]
-                data = query_scb_chunk(
-                    NATIONAL_CKM_API_URL,
-                    [
-                        ("Alder", ckm_query_ages),
-                        ("Kon", all_sexes),
-                        ("ContentsCode", [ckm_contents]),
-                        ("Tid", year_chunk),
-                    ],
-                )
-                for row in data:
-                    age_code, sex_code, year = row["key"][:3]
-                    val = _parse_int_value(row["values"][0])
-                    if ckm_tot_age and age_code == ckm_tot_age:
-                        total_sex_year[(sex_code, year)] += val
-                    else:
-                        bracket = ckm_age_to_bracket.get(age_code)
-                        if bracket is not None:
-                            bracket_sex_year[(bracket, sex_code, year)] += val
-                            if not ckm_tot_age:
-                                total_sex_year[(sex_code, year)] += val
+            # In CKM tables, ages go up to 99 + '100+1' (mapped to 95-104 år)
+            ckm_age_plan = _build_age_plan(var_ckm["Alder"]["values"],
+                                           max_open_age=105,
+                                           tot_candidates=("TotSA", "tot"))
+            age_brackets = list(
+                dict.fromkeys((*age_brackets, *ckm_age_plan.brackets)))
+            _fetch_national_period(NATIONAL_CKM_API_URL, ckm_years,
+                                   ckm_age_plan, all_sexes, ckm_contents,
+                                   bracket_sex_year, total_sex_year)
 
     all_years = sorted(hist_years + ckm_years, key=int)
 
@@ -421,6 +433,67 @@ def download_and_write_national_files(
     return all_years
 
 
+def _fetch_subnational_counties(
+        api_url: str, years: Sequence[str], county_codes: Sequence[str],
+        county_code_to_nuts: Mapping[str,
+                                     Tuple[str, str,
+                                           str]], all_marital: Sequence[str],
+        age_plan: _AgePlan, all_sexes: Sequence[str], contents_code: str,
+        ms_sex_year: Dict[Tuple[str, str, str, str],
+                          int], age_ms_sex_year: Dict[Tuple[str, str, str, str,
+                                                            str], int]) -> None:
+    """Fetches and accumulates county-level counts rolled up to NUTS1/2/3 in 5-year chunks."""
+    for i in range(0, len(years), 5):
+        data = query_scb_chunk(api_url, [("Region", county_codes),
+                                         ("Civilstand", all_marital),
+                                         ("Alder", age_plan.query_ages),
+                                         ("Kon", all_sexes),
+                                         ("ContentsCode", [contents_code]),
+                                         ("Tid", years[i:i + 5])])
+        for row in data:
+            c_code, ms_code, age_code, sex_code, year = row["key"][:5]
+            val = _parse_int_value(row["values"][0])
+            if age_plan.tot_age is not None and age_code == age_plan.tot_age:
+                for reg_label in county_code_to_nuts[c_code]:
+                    ms_sex_year[(reg_label, ms_code, sex_code, year)] += val
+                continue
+            bracket = age_plan.code_to_bracket.get(age_code)
+            if bracket is None:
+                continue
+            for reg_label in county_code_to_nuts[c_code]:
+                age_ms_sex_year[(reg_label, ms_code, bracket, sex_code,
+                                 year)] += val
+                if age_plan.tot_age is None:
+                    ms_sex_year[(reg_label, ms_code, sex_code, year)] += val
+
+
+def _fetch_subnational_municipalities(
+        api_url: str, years: Sequence[str], muni_codes: Sequence[str],
+        muni_code_to_label: Mapping[str, str], all_marital: Sequence[str],
+        age_plan: _AgePlan, all_sexes: Sequence[str], contents_code: str,
+        ms_sex_year: Dict[Tuple[str, str, str, str], int]) -> None:
+    """Fetches and accumulates municipality-level counts."""
+    if age_plan.tot_age is not None:
+        muni_ages: Sequence[str] = (age_plan.tot_age,)
+        muni_year_chunk = 20
+    else:
+        muni_ages = age_plan.single_ages
+        muni_year_chunk = 1
+
+    for i in range(0, len(years), muni_year_chunk):
+        data = query_scb_chunk(api_url, [("Region", muni_codes),
+                                         ("Civilstand", all_marital),
+                                         ("Alder", muni_ages),
+                                         ("Kon", all_sexes),
+                                         ("ContentsCode", [contents_code]),
+                                         ("Tid", years[i:i + muni_year_chunk])])
+        for row in data:
+            m_code, ms_code, _, sex_code, year = row["key"][:5]
+            reg_label = muni_code_to_label[m_code]
+            ms_sex_year[(reg_label, ms_code, sex_code,
+                         year)] += _parse_int_value(row["values"][0])
+
+
 def download_and_write_subnational_files(
     output_dir: str,
     places_csv_path: str = os.path.join(_SCRIPT_DIR,
@@ -430,15 +503,11 @@ def download_and_write_subnational_files(
 ) -> List[str]:
     """Downloads Sub-National population (1968-2024 from BefolkningNy and 2025+ from BefolkningCKM) and writes 19 CSVs."""
     county_name_to_nuts, nuts_groups = _load_nuts_hierarchy(places_csv_path)
-    meta = fetch_metadata(SUBNATIONAL_API_URL)
-    var_map = {v["code"]: v for v in meta.get("variables", [])}
-
-    hist_years = sorted(
-        (y for y in var_map["Tid"]["values"]
-         if y.isdigit() and int(y) >= start_year and int(y) <= 2024 and
-         (end_year is None or int(y) <= end_year)),
-        key=int,
-    )
+    var_map = _fetch_var_map(SUBNATIONAL_API_URL)
+    hist_years = _select_years(var_map["Tid"]["values"],
+                               start_year,
+                               end_year,
+                               year_cap=2024)
 
     county_codes: List[str] = []
     county_code_to_nuts: Dict[str, Tuple[str, str, str]] = {}
@@ -472,30 +541,15 @@ def download_and_write_subnational_files(
                      if c != "SC"]
     all_marital = [c for c, _ in marital_items]
 
-    sex_items = [(c, t.strip()) for c, t in zip(
-        var_map["Kon"]["values"],
-        var_map["Kon"].get("valueTexts", var_map["Kon"]["values"]),
-    ) if c in ("1", "2")]
-    all_sexes = [c for c, _ in sex_items]
+    sex_items, all_sexes = _extract_sex_items(var_map)
     contents_code = ("BE0101N1"
                      if "BE0101N1" in var_map["ContentsCode"]["values"] else
                      var_map["ContentsCode"]["values"][0])
 
-    single_ages: List[str] = []
-    age_code_to_bracket: Dict[str, str] = {}
-    age_brackets: List[str] = []
-    available_ages = var_map["Alder"]["values"]
-    for age_code in available_ages:
-        bracket = _age_to_bracket(age_code, max_open_age=95)
-        if bracket is not None:
-            single_ages.append(age_code)
-            age_code_to_bracket[age_code] = bracket
-            if bracket not in age_brackets:
-                age_brackets.append(bracket)
-
-    tot_age_code = "tot" if "tot" in available_ages else None
-    county_query_ages = (single_ages +
-                         [tot_age_code] if tot_age_code else single_ages)
+    hist_age_plan = _build_age_plan(var_map["Alder"]["values"],
+                                    max_open_age=95,
+                                    tot_candidates=("tot",))
+    age_brackets = list(hist_age_plan.brackets)
 
     ms_sex_year: Dict[Tuple[str, str, str, str],
                       int] = collections.defaultdict(int)
@@ -503,140 +557,47 @@ def download_and_write_subnational_files(
                           int] = (collections.defaultdict(int))
 
     # 1A. Fetch 21 Counties from BefolkningNy (1968-2024) by single-year ages + 'tot'
-    for i in range(0, len(hist_years), 5):
-        year_chunk = hist_years[i:i + 5]
-        data = query_scb_chunk(
-            SUBNATIONAL_API_URL,
-            [
-                ("Region", county_codes),
-                ("Civilstand", all_marital),
-                ("Alder", county_query_ages),
-                ("Kon", all_sexes),
-                ("ContentsCode", [contents_code]),
-                ("Tid", year_chunk),
-            ],
-        )
-        for row in data:
-            c_code, ms_code, age_code, sex_code, year = row["key"][:5]
-            val = _parse_int_value(row["values"][0])
-            if tot_age_code and age_code == tot_age_code:
-                for reg_label in county_code_to_nuts[c_code]:
-                    ms_sex_year[(reg_label, ms_code, sex_code, year)] += val
-            else:
-                bracket = age_code_to_bracket.get(age_code)
-                if bracket is not None:
-                    for reg_label in county_code_to_nuts[c_code]:
-                        age_ms_sex_year[(reg_label, ms_code, bracket, sex_code,
-                                         year)] += val
-                        if not tot_age_code:
-                            ms_sex_year[(reg_label, ms_code, sex_code,
-                                         year)] += val
+    _fetch_subnational_counties(SUBNATIONAL_API_URL, hist_years, county_codes,
+                                county_code_to_nuts, all_marital, hist_age_plan,
+                                all_sexes, contents_code, ms_sex_year,
+                                age_ms_sex_year)
 
     # 2A. Fetch 290 Municipalities from BefolkningNy (1968-2024) with Alder='tot'
-    muni_ages = [tot_age_code] if tot_age_code is not None else single_ages
-    muni_year_chunk = 20 if tot_age_code is not None else 1
-    for i in range(0, len(hist_years), muni_year_chunk):
-        year_chunk = hist_years[i:i + muni_year_chunk]
-        data = query_scb_chunk(
-            SUBNATIONAL_API_URL,
-            [
-                ("Region", muni_codes),
-                ("Civilstand", all_marital),
-                ("Alder", muni_ages),
-                ("Kon", all_sexes),
-                ("ContentsCode", [contents_code]),
-                ("Tid", year_chunk),
-            ],
-        )
-        for row in data:
-            m_code, ms_code, _, sex_code, year = row["key"][:5]
-            reg_label = muni_code_to_label[m_code]
-            ms_sex_year[(reg_label, ms_code, sex_code,
-                         year)] += _parse_int_value(row["values"][0])
+    _fetch_subnational_municipalities(SUBNATIONAL_API_URL, hist_years,
+                                      muni_codes, muni_code_to_label,
+                                      all_marital, hist_age_plan, all_sexes,
+                                      contents_code, ms_sex_year)
 
     # 1B & 2B. Discover and fetch 2025+ years from BefolkningCKM
     ckm_years: List[str] = []
     if end_year is None or end_year >= 2025:
-        meta_ckm = fetch_metadata(SUBNATIONAL_CKM_API_URL)
-        var_ckm = {v["code"]: v for v in meta_ckm.get("variables", [])}
-        ckm_years = sorted(
-            (y for y in var_ckm.get("Tid", {}).get("values", [])
-             if y.isdigit() and int(y) >= max(start_year, 2025) and
-             y not in hist_years and (end_year is None or int(y) <= end_year)),
-            key=int,
-        )
+        var_ckm = _fetch_var_map(SUBNATIONAL_CKM_API_URL)
+        ckm_years = _select_years(
+            var_ckm.get("Tid", {}).get("values", []), max(start_year, 2025),
+            end_year)
         if ckm_years:
             ckm_contents = ("000007ME"
                             if "000007ME" in var_ckm["ContentsCode"]["values"]
                             else var_ckm["ContentsCode"]["values"][0])
-            available_ckm_ages = var_ckm["Alder"]["values"]
-            ckm_single_ages: List[str] = []
-            ckm_age_to_bracket: Dict[str, str] = {}
-            for age_code in available_ckm_ages:
-                bracket = _age_to_bracket(age_code, max_open_age=95)
-                if bracket is not None:
-                    ckm_single_ages.append(age_code)
-                    ckm_age_to_bracket[age_code] = bracket
-                    if bracket not in age_brackets:
-                        age_brackets.append(bracket)
-            ckm_tot_age = ("TotSA" if "TotSA" in available_ckm_ages else
-                           ("tot" if "tot" in available_ckm_ages else None))
-            ckm_county_ages = (ckm_single_ages + [ckm_tot_age]
-                               if ckm_tot_age else ckm_single_ages)
+            ckm_age_plan = _build_age_plan(var_ckm["Alder"]["values"],
+                                           max_open_age=95,
+                                           tot_candidates=("TotSA", "tot"))
+            age_brackets = list(
+                dict.fromkeys((*age_brackets, *ckm_age_plan.brackets)))
 
             # 1B. Fetch 21 Counties from BefolkningCKM (2025+)
-            for i in range(0, len(ckm_years), 5):
-                year_chunk = ckm_years[i:i + 5]
-                data = query_scb_chunk(
-                    SUBNATIONAL_CKM_API_URL,
-                    [
-                        ("Region", county_codes),
-                        ("Civilstand", all_marital),
-                        ("Alder", ckm_county_ages),
-                        ("Kon", all_sexes),
-                        ("ContentsCode", [ckm_contents]),
-                        ("Tid", year_chunk),
-                    ],
-                )
-                for row in data:
-                    c_code, ms_code, age_code, sex_code, year = row["key"][:5]
-                    val = _parse_int_value(row["values"][0])
-                    if ckm_tot_age and age_code == ckm_tot_age:
-                        for reg_label in county_code_to_nuts[c_code]:
-                            ms_sex_year[(reg_label, ms_code, sex_code,
-                                         year)] += val
-                    else:
-                        bracket = ckm_age_to_bracket.get(age_code)
-                        if bracket is not None:
-                            for reg_label in county_code_to_nuts[c_code]:
-                                age_ms_sex_year[(reg_label, ms_code, bracket,
-                                                 sex_code, year)] += val
-                                if not ckm_tot_age:
-                                    ms_sex_year[(reg_label, ms_code, sex_code,
-                                                 year)] += val
+            _fetch_subnational_counties(SUBNATIONAL_CKM_API_URL, ckm_years,
+                                        county_codes, county_code_to_nuts,
+                                        all_marital, ckm_age_plan, all_sexes,
+                                        ckm_contents, ms_sex_year,
+                                        age_ms_sex_year)
 
             # 2B. Fetch 290 Municipalities from BefolkningCKM (2025+)
-            ckm_muni_ages = ([ckm_tot_age]
-                             if ckm_tot_age is not None else ckm_single_ages)
-            ckm_muni_chunk = 20 if ckm_tot_age is not None else 1
-            for i in range(0, len(ckm_years), ckm_muni_chunk):
-                year_chunk = ckm_years[i:i + ckm_muni_chunk]
-                data = query_scb_chunk(
-                    SUBNATIONAL_CKM_API_URL,
-                    [
-                        ("Region", muni_codes),
-                        ("Civilstand", all_marital),
-                        ("Alder", ckm_muni_ages),
-                        ("Kon", all_sexes),
-                        ("ContentsCode", [ckm_contents]),
-                        ("Tid", year_chunk),
-                    ],
-                )
-                for row in data:
-                    m_code, ms_code, _, sex_code, year = row["key"][:5]
-                    reg_label = muni_code_to_label[m_code]
-                    ms_sex_year[(reg_label, ms_code, sex_code,
-                                 year)] += _parse_int_value(row["values"][0])
+            _fetch_subnational_municipalities(SUBNATIONAL_CKM_API_URL,
+                                              ckm_years, muni_codes,
+                                              muni_code_to_label, all_marital,
+                                              ckm_age_plan, all_sexes,
+                                              ckm_contents, ms_sex_year)
 
     all_years = sorted(hist_years + ckm_years, key=int)
 
