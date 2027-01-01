@@ -30,6 +30,7 @@ queries state by state, automatically detects if a state query exceeds the
 75,000 row cap, and splits into smaller year chunks to download complete data.
 """
 
+import contextlib
 import csv
 import datetime
 import io
@@ -158,6 +159,16 @@ LARGE_STATES: set[str] = {
 # trigger HTTP 504 Gateway Timeouts when queried across multiple years during peak traffic hours.
 SINGLE_YEAR_STATES: set[str] = {"48"}
 
+# Grouping fields for CDC WONDER D158 queries:
+# B_1: Year, B_2: County, B_3: ICD-10 113 Cause List, B_4/B_5: *None*
+_GROUPING_OVERRIDES = {
+    "B_1": "D158.V1-level1",
+    "B_2": "D158.V9-level2",
+    "B_3": "D158.V4",
+    "B_4": "*None*",
+    "B_5": "*None*",
+}
+
 FLAGS = flags.FLAGS
 CURRENT_YEAR = datetime.date.today().year
 
@@ -259,11 +270,10 @@ class CdcWonderCountyMortalityDownloader:
     )
     def init_session(self):
         """Connects to landing page, agrees to terms, and stores pre-populated form state."""
-        if hasattr(self, "session") and self.session:
-            try:
-                self.session.close()
-            except Exception:
-                pass
+        existing_session = getattr(self, "session", None)
+        if existing_session:
+            with contextlib.suppress(Exception):
+                existing_session.close()
         self.session = self._create_session()
         self.action_url = None
         self.base_post_data = []
@@ -307,28 +317,18 @@ class CdcWonderCountyMortalityDownloader:
                 continue
             if el.name == "input":
                 itype = el.get("type", "text").lower()
-                if itype in ["submit", "button", "reset", "image"]:
+                if itype in ("submit", "button", "reset", "image"):
                     continue
-                if itype in ["checkbox", "radio"]:
-                    if el.has_attr("checked"):
-                        self.base_post_data.append((name, el.get("value",
-                                                                 "on")))
-                else:
+                if itype not in ("checkbox", "radio"):
                     self.base_post_data.append((name, el.get("value", "")))
+                elif el.has_attr("checked"):
+                    self.base_post_data.append((name, el.get("value", "on")))
             elif el.name == "select":
-                selected_opts = [
-                    opt for opt in el.find_all("option")
-                    if opt.has_attr("selected")
-                ]
-                if selected_opts:
-                    for opt in selected_opts:
-                        self.base_post_data.append((name, opt.get("value", "")))
-                else:
-                    if not el.has_attr("multiple"):
-                        first_opt = el.find("option")
-                        if first_opt:
-                            self.base_post_data.append(
-                                (name, first_opt.get("value", "")))
+                options = el.find_all("option", selected=True)
+                if not options and not el.has_attr("multiple"):
+                    options = el.find_all("option", limit=1)
+                self.base_post_data.extend(
+                    (name, opt.get("value", "")) for opt in options)
             elif el.name == "textarea":
                 self.base_post_data.append((name, el.text or ""))
 
@@ -376,38 +376,12 @@ class CdcWonderCountyMortalityDownloader:
             state_fips: str,
             years: Optional[List[str]] = None) -> List[Tuple[str, str]]:
         """Constructs query payload for county-level mortality across all causes."""
-        query_data: List[Tuple[str, str]] = []
-        for k, v in self.base_post_data:
-            # Grouping fields:
-            # B_1: Year
-            # B_2: County
-            # B_3: ICD-10 113 Cause List
-            # B_4: *None*
-            # B_5: *None*
-            if k == "B_1":
-                query_data.append((k, "D158.V1-level1"))
-            elif k == "B_2":
-                query_data.append((k, "D158.V9-level2"))
-            elif k == "B_3":
-                query_data.append((k, "D158.V4"))
-            elif k == "B_4":
-                query_data.append((k, "*None*"))
-            elif k == "B_5":
-                query_data.append((k, "*None*"))
-            elif k == "F_D158.V9":
-                # Filter by state FIPS code
-                query_data.append((k, state_fips))
-            elif k == "F_D158.V1":
-                # Year filter - handled below
-                if not years:
-                    query_data.append((k, v))
-            else:
-                query_data.append((k, v))
-
+        overrides = {**_GROUPING_OVERRIDES, "F_D158.V9": state_fips}
+        query_data = [(k, overrides.get(k, v))
+                      for k, v in self.base_post_data
+                      if not (years and k == "F_D158.V1")]
         if years:
-            for y in years:
-                query_data.append(("F_D158.V1", y))
-
+            query_data.extend(("F_D158.V1", y) for y in years)
         query_data.append(("action-Export Results", "Export Results"))
         return query_data
 
@@ -505,9 +479,8 @@ class CdcWonderCountyMortalityDownloader:
         if self.available_years:
             years = self.filter_available_years(years)
         results: List[Tuple[str, str]] = []
-        need_partitioning = state_fips in LARGE_STATES
 
-        if not need_partitioning:
+        if state_fips not in LARGE_STATES:
             logging.info(
                 "Querying full year range (%s) for state FIPS %s (%s)...",
                 years,
@@ -516,8 +489,7 @@ class CdcWonderCountyMortalityDownloader:
             )
             try:
                 tsv_text = self.execute_query(state_fips, years, max_retries=1)
-                first_line = tsv_text.splitlines()[0] if tsv_text else ""
-                if "County Code" in first_line:
+                if _is_valid_tsv(tsv_text):
                     results.append(("all", tsv_text))
                     time.sleep(self.delay)
                     return results
@@ -525,7 +497,6 @@ class CdcWonderCountyMortalityDownloader:
                     "%s response not TSV (likely exceeded 75k rows). Partitioning into chunks...",
                     state_name,
                 )
-                need_partitioning = True
             except Exception as e:
                 logging.warning(
                     "Querying all %d years for %s encountered %s. Partitioning into year chunks...",
@@ -533,69 +504,62 @@ class CdcWonderCountyMortalityDownloader:
                     state_name,
                     e,
                 )
-                need_partitioning = True
 
-        if need_partitioning:
-            logging.info("Partitioning %s (%s) into chunks...", state_name,
-                         state_fips)
-            use_single_years = (len(years) <= 2) or (state_fips
-                                                     in SINGLE_YEAR_STATES)
-            i = 0
-            while i < len(years):
-                if not use_single_years and (i + 1 < len(years)):
-                    year_chunk = years[i:i + 2]
-                    chunk_label = f"{year_chunk[0]}_{year_chunk[-1]}"
-                    logging.info("Querying chunk %s for %s...", chunk_label,
-                                 state_name)
-                    time.sleep(self.delay)
+        logging.info("Partitioning %s (%s) into chunks...", state_name,
+                     state_fips)
+        use_single_years = (len(years) <= 2) or (state_fips
+                                                 in SINGLE_YEAR_STATES)
+        i = 0
+        while i < len(years):
+            if not use_single_years and (i + 1 < len(years)):
+                year_chunk = years[i:i + 2]
+                chunk_label = f"{year_chunk[0]}_{year_chunk[-1]}"
+                logging.info("Querying chunk %s for %s...", chunk_label,
+                             state_name)
+                time.sleep(self.delay)
 
-                    chunk_tsv = ""
-                    success = False
-                    try:
-                        chunk_tsv = self.execute_query(state_fips,
-                                                       year_chunk,
-                                                       max_retries=2)
-                        chunk_first_line = chunk_tsv.splitlines(
-                        )[0] if chunk_tsv else ""
-                        if "County Code" in chunk_first_line:
-                            success = True
-                        else:
-                            logging.warning(
-                                "Chunk %s response for %s did not contain valid TSV data. "
-                                "Splitting into single years.",
-                                chunk_label,
-                                state_name,
-                            )
-                    except Exception as e:
-                        logging.warning(
-                            "Chunk %s for %s failed with %s. Falling back to single-year "
-                            "queries for this state.",
-                            chunk_label,
-                            state_name,
-                            e,
-                        )
-
-                    if success:
+                try:
+                    chunk_tsv = self.execute_query(state_fips,
+                                                   year_chunk,
+                                                   max_retries=2)
+                    if _is_valid_tsv(chunk_tsv):
                         results.append((chunk_label, chunk_tsv))
                         i += 2
                         continue
-                    else:
-                        use_single_years = True
-
-                single_year = years[i]
-                logging.info("Querying single year %s for %s...", single_year,
-                             state_name)
-                time.sleep(self.delay)
-                sy_text = self.execute_query(state_fips, [single_year])
-                first_line = sy_text.splitlines()[0] if sy_text else ""
-                if "County Code" not in first_line:
-                    raise ValueError(
-                        f"Failed to query {state_name} even for single year {single_year}."
+                    logging.warning(
+                        "Chunk %s response for %s did not contain valid TSV data. "
+                        "Splitting into single years.",
+                        chunk_label,
+                        state_name,
                     )
-                results.append((single_year, sy_text))
-                i += 1
+                except Exception as e:
+                    logging.warning(
+                        "Chunk %s for %s failed with %s. Falling back to single-year "
+                        "queries for this state.",
+                        chunk_label,
+                        state_name,
+                        e,
+                    )
+                use_single_years = True
 
-            return results
+            single_year = years[i]
+            logging.info("Querying single year %s for %s...", single_year,
+                         state_name)
+            time.sleep(self.delay)
+            sy_text = self.execute_query(state_fips, [single_year])
+            if not _is_valid_tsv(sy_text):
+                raise ValueError(
+                    f"Failed to query {state_name} even for single year {single_year}."
+                )
+            results.append((single_year, sy_text))
+            i += 1
+
+        return results
+
+
+def _is_valid_tsv(text: str) -> bool:
+    """Returns True if the CDC WONDER response starts with a TSV header row."""
+    return bool(text) and "County Code" in text.splitlines()[0]
 
 
 def save_tsv_as_csv(raw_tsv: str, output_csv_path: str) -> int:
@@ -610,15 +574,13 @@ def save_tsv_as_csv(raw_tsv: str, output_csv_path: str) -> int:
         for row in tsv_reader:
             if not row:
                 continue
-            if row[0].startswith("---") or (len(row) > 1 and
-                                            row[1].startswith("---")):
+            if any(c.startswith("---") for c in row[:2]):
                 break
             csv_writer.writerow(row)
             row_count += 1
 
     if row_count <= 1:
-        if os.path.exists(temp_csv_path):
-            os.unlink(temp_csv_path)
+        Path(temp_csv_path).unlink(missing_ok=True)
         raise ValueError(
             f"Extracted TSV for {output_csv_path} contains no observation data "
             f"(row_count={row_count}).")
@@ -634,14 +596,10 @@ def _has_data_rows(file_path: Path) -> bool:
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             reader = csv.reader(f)
-            header = next(reader, None)
-            if not header:
+            if not next(reader, None):
                 return False
-            for row in reader:
-                if row and not row[0].startswith(
-                        "---") and not row[0].startswith("Total"):
-                    return True
-        return False
+            return any(row and not row[0].startswith(("---", "Total"))
+                       for row in reader)
     except Exception:
         return False
 
@@ -697,8 +655,7 @@ def copy_historical_data_from_gcs(
             )
         os.replace(temp_path, dest_path)
     except Exception:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
         raise
 
     logging.info("Copied gs://%s/%s -> %s", gcs_bucket, blob_path, dest_path)
@@ -719,54 +676,43 @@ def is_state_downloaded(output_dir: str,
     if single_file.exists():
         if len(matches) > 1:
             return False
-        found_years = set()
         try:
             with open(single_file, "r", encoding="utf-8",
                       errors="replace") as f:
                 reader = csv.reader(f)
                 header = next(reader, None)
-                if header:
-                    year_col_idx = 1
-                    if "Year" in header:
-                        year_col_idx = header.index("Year")
-                    for row in reader:
-                        if len(row) > year_col_idx:
-                            year_val = row[year_col_idx].strip()
-                            if years is None or year_val in years:
-                                found_years.add(year_val)
-                    if years is None and found_years:
-                        return True
-                    if years and len(found_years) == len(years):
-                        return True
+                if not header:
+                    return False
+                year_col_idx = (header.index("Year") if "Year" in header else 1)
+                found_years = {
+                    row[year_col_idx].strip()
+                    for row in reader
+                    if len(row) > year_col_idx
+                }
+                if years is None:
+                    return bool(found_years)
+                return bool(years) and len(
+                    found_years.intersection(years)) == len(years)
         except Exception:
-            pass
-        return False
+            return False
 
     # If no specific years requested, check if any matching file has valid data rows
     if not years:
         return any(_has_data_rows(f) for f in matches)
 
-    # Otherwise, check if every year in years is covered by at least one chunk file with data rows
-    for y in years:
-        year_covered = False
-        for f in matches:
-            if f.name == single_file.name:
-                continue
-            if not _has_data_rows(f):
-                continue
-            if f"_{y}.csv" in f.name or f"_{y}_" in f.name:
-                year_covered = True
-                break
-            range_match = re.search(r"_(\d{4})_(\d{4})\.csv$", f.name)
-            if range_match and y.isdigit():
-                start_yr, end_yr = int(range_match.group(1)), int(
-                    range_match.group(2))
-                if start_yr <= int(y) <= end_yr:
-                    year_covered = True
-                    break
-        if not year_covered:
-            return False
-    return True
+    # Otherwise, collect all years covered by valid chunk files
+    covered_years = set()
+    for f in matches:
+        if not _has_data_rows(f):
+            continue
+        covered_years.update(f.stem.split("_")[1:])
+        range_match = re.search(r"_(\d{4})_(\d{4})\.csv$", f.name)
+        if range_match:
+            start_yr, end_yr = (int(range_match.group(1)),
+                                int(range_match.group(2)))
+            covered_years.update(str(yr) for yr in range(start_yr, end_yr + 1))
+
+    return set(years).issubset(covered_years)
 
 
 def _should_skip_state(
@@ -790,6 +736,18 @@ def _should_skip_state(
         len(existing_files),
     )
     return True
+
+
+def _refresh_session_or_reset(
+    downloader: CdcWonderCountyMortalityDownloader,
+    failure_label: str,
+) -> None:
+    """Re-initializes the downloader session, clearing action_url on failure."""
+    try:
+        downloader.init_session()
+    except Exception as init_err:
+        logging.warning("%s: %s", failure_label, init_err)
+        downloader.action_url = None
 
 
 def download_county_mortality_data(
@@ -855,10 +813,9 @@ def download_county_mortality_data(
         try:
             results = downloader.download_state(state_fips, years)
             for chunk_label, tsv_data in results:
-                if chunk_label == "all":
-                    filename = f"UnderlyingCauseofDeath_County_{state_fips}.csv"
-                else:
-                    filename = f"UnderlyingCauseofDeath_County_{state_fips}_{chunk_label}.csv"
+                suffix = "" if chunk_label == "all" else f"_{chunk_label}"
+                filename = (
+                    f"UnderlyingCauseofDeath_County_{state_fips}{suffix}.csv")
 
                 filepath = os.path.join(output_dir, filename)
                 rows = save_tsv_as_csv(tsv_data, filepath)
@@ -877,14 +834,10 @@ def download_county_mortality_data(
                 e,
             )
             failed_states.append(state_name)
-            try:
-                downloader.init_session()
-            except Exception as init_err:
-                logging.warning(
-                    "Session renewal after state failure also failed: %s",
-                    init_err,
-                )
-                downloader.action_url = None
+            _refresh_session_or_reset(
+                downloader,
+                "Session renewal after state failure also failed",
+            )
 
         # Proactive session rotation after batch_size states (outside state try block)
         if state_succeeded and states_in_batch >= batch_size and idx < len(
@@ -897,14 +850,10 @@ def download_county_mortality_data(
             )
             time.sleep(batch_cooldown)
             states_in_batch = 0
-            try:
-                downloader.init_session()
-            except Exception as init_err:
-                logging.warning(
-                    "Proactive session refresh after batch failed: %s",
-                    init_err,
-                )
-                downloader.action_url = None
+            _refresh_session_or_reset(
+                downloader,
+                "Proactive session refresh after batch failed",
+            )
 
     logging.info(
         "Download complete: Saved %d files with %d total rows in %s.",
