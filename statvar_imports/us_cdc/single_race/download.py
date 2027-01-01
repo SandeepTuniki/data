@@ -63,6 +63,14 @@ _SESSION_EXPIRED_MARKERS = (
     "session has timed out",
     "action-i agree",
 )
+# Grouping fields: Year, County, Sex, Single Race 6, ICD-10 113 Cause List
+_GROUPING_FIELDS: Dict[str, str] = {
+    "B_1": "D158.V1-level1",
+    "B_2": "D158.V9-level2",
+    "B_3": "D158.V7",
+    "B_4": "D158.V42",
+    "B_5": "D158.V4",
+}
 
 # 50 States + District of Columbia FIPS codes
 US_STATES: Dict[str, str] = {
@@ -207,7 +215,7 @@ def parse_year_list(year_str: str) -> List[str]:
     if "-" in year_str and not year_str.startswith("-"):
         parts = year_str.split("-")
         start, end = int(parts[0]), int(parts[1])
-        return [str(y) for y in range(start, end + 1)]
+        return list(map(str, range(start, end + 1)))
     return [y.strip() for y in year_str.split(",") if y.strip()]
 
 
@@ -241,11 +249,9 @@ def _is_row_limit_response(text: str) -> bool:
 
 def _is_session_expired_response(text: str) -> bool:
     """Returns True if non-TSV text indicates an expired or reset session."""
-    if not text or _is_valid_tsv(text):
+    if not text or _is_valid_tsv(text) or _is_row_limit_response(text):
         return False
     body_lower = text.lower()
-    if any(marker in body_lower for marker in _ROW_LIMIT_MARKERS):
-        return False
     return any(marker in body_lower for marker in _SESSION_EXPIRED_MARKERS)
 
 
@@ -294,9 +300,10 @@ class CdcWonderSingleRaceDownloader:
            exceptions=(requests.RequestException, ValueError))
     def init_session(self):
         """Accesses landing page, submits agreement, and extracts base query form parameters."""
-        if hasattr(self, "session") and self.session:
+        existing_session = getattr(self, "session", None)
+        if existing_session:
             try:
-                self.session.close()
+                existing_session.close()
             except Exception:
                 pass
         self.session = self._create_session()
@@ -368,19 +375,11 @@ class CdcWonderSingleRaceDownloader:
                 else:
                     self.base_post_data.append((name, el.get("value", "")))
             elif el.name == "select":
-                selected_opts = [
-                    opt for opt in el.find_all("option")
-                    if opt.has_attr("selected")
-                ]
-                if selected_opts:
-                    for opt in selected_opts:
-                        self.base_post_data.append((name, opt.get("value", "")))
-                else:
-                    if not el.has_attr("multiple"):
-                        first_opt = el.find("option")
-                        if first_opt:
-                            self.base_post_data.append(
-                                (name, first_opt.get("value", "")))
+                selected_opts = el.find_all("option", selected=True)
+                if not selected_opts and not el.has_attr("multiple"):
+                    selected_opts = el.find_all("option", limit=1)
+                for opt in selected_opts:
+                    self.base_post_data.append((name, opt.get("value", "")))
             elif el.name == "textarea":
                 self.base_post_data.append((name, el.text or ""))
 
@@ -393,33 +392,12 @@ class CdcWonderSingleRaceDownloader:
             state_fips: str,
             years: Optional[List[str]] = None) -> List[Tuple[str, str]]:
         """Constructs query payload for single race mortality with groupings and filters."""
+        overrides = {**_GROUPING_FIELDS, "F_D158.V9": state_fips}
         query_data: List[Tuple[str, str]] = []
         for k, v in self.base_post_data:
-            # Grouping fields:
-            # B_1: Year
-            # B_2: County
-            # B_3: Sex
-            # B_4: Single Race 6
-            # B_5: ICD-10 113 Cause List
-            if k == "B_1":
-                query_data.append((k, "D158.V1-level1"))
-            elif k == "B_2":
-                query_data.append((k, "D158.V9-level2"))
-            elif k == "B_3":
-                query_data.append((k, "D158.V7"))
-            elif k == "B_4":
-                query_data.append((k, "D158.V42"))
-            elif k == "B_5":
-                query_data.append((k, "D158.V4"))
-            elif k == "F_D158.V9":
-                # Filter by state FIPS code
-                query_data.append((k, state_fips))
-            elif k == "F_D158.V1":
-                # Year filter - handle separately below if specific years requested
-                if not years:
-                    query_data.append((k, v))
-            else:
-                query_data.append((k, v))
+            if k == "F_D158.V1" and years:
+                continue
+            query_data.append((k, overrides.get(k, v)))
 
         if years:
             for y in years:
@@ -545,23 +523,33 @@ class CdcWonderSingleRaceDownloader:
         raise RuntimeError(
             f"Failed to query {state_fips} after {max_retries} attempts.")
 
-    def _retry_single_year_if_needed(self, state_fips: str, state_name: str,
-                                     year: str, response_text: str) -> str:
+    def _retry_single_year_if_needed(
+        self,
+        state_fips: str,
+        state_name: str,
+        year: str,
+        response_text: str,
+        error_context: str,
+    ) -> str:
         """Renews session and retries once for unexpected single-year non-TSV."""
-        if (_is_valid_tsv(response_text) or
-                _is_row_limit_response(response_text)):
+        if _is_valid_tsv(response_text):
             return response_text
-        logging.warning(
-            "Single-year query for %s (%s) returned non-TSV (%s). "
-            "Retrying once with a fresh session...",
-            state_name,
-            year,
-            _response_snippet(response_text),
-        )
-        if response_text != _HTTP_400_MARKER:
-            self.init_session()
-        time.sleep(self.delay)
-        return self.execute_query(state_fips, [year])
+        if not _is_row_limit_response(response_text):
+            logging.warning(
+                "Single-year query for %s (%s) returned non-TSV (%s). "
+                "Retrying once with a fresh session...",
+                state_name,
+                year,
+                _response_snippet(response_text),
+            )
+            if response_text != _HTTP_400_MARKER:
+                self.init_session()
+            time.sleep(self.delay)
+            response_text = self.execute_query(state_fips, [year])
+        if not _is_valid_tsv(response_text):
+            raise ValueError(
+                f"{error_context}: {_response_snippet(response_text, 300)}")
+        return response_text
 
     def download_state(self, state_fips: str,
                        years: List[str]) -> List[Tuple[str, str]]:
@@ -613,37 +601,44 @@ class CdcWonderSingleRaceDownloader:
             time.sleep(self.delay)
             chunk_text = self.execute_query(state_fips, year_chunk)
 
-            if not _is_valid_tsv(chunk_text):
-                # If 2-year chunk is still too big, try 1-year chunks
-                if len(year_chunk) > 1:
-                    logging.warning(
-                        "Chunk %s response not TSV for %s (%s). Splitting into "
-                        "1-year chunks...",
-                        chunk_label,
-                        state_name,
-                        _response_snippet(chunk_text),
-                    )
-                    for single_year in year_chunk:
-                        time.sleep(self.delay)
-                        sy_text = self.execute_query(state_fips, [single_year])
-                        sy_text = self._retry_single_year_if_needed(
-                            state_fips, state_name, single_year, sy_text)
-                        if not _is_valid_tsv(sy_text):
-                            raise ValueError(
-                                f"Failed to query {state_name} even for single year "
-                                f"{single_year}: "
-                                f"{_response_snippet(sy_text, 300)}")
-                        chunk_results.append((single_year, sy_text))
-                else:
-                    chunk_text = self._retry_single_year_if_needed(
-                        state_fips, state_name, year_chunk[0], chunk_text)
-                    if not _is_valid_tsv(chunk_text):
-                        raise ValueError(
-                            f"Failed to query {state_name} for chunk {chunk_label}: "
-                            f"{_response_snippet(chunk_text, 300)}")
-                    chunk_results.append((chunk_label, chunk_text))
-            else:
+            if _is_valid_tsv(chunk_text):
                 chunk_results.append((chunk_label, chunk_text))
+                continue
+
+            if len(year_chunk) == 1:
+                chunk_text = self._retry_single_year_if_needed(
+                    state_fips,
+                    state_name,
+                    year_chunk[0],
+                    chunk_text,
+                    error_context=(
+                        f"Failed to query {state_name} for chunk {chunk_label}"
+                    ),
+                )
+                chunk_results.append((chunk_label, chunk_text))
+                continue
+
+            # If 2-year chunk is still too big, try 1-year chunks
+            logging.warning(
+                "Chunk %s response not TSV for %s (%s). Splitting into "
+                "1-year chunks...",
+                chunk_label,
+                state_name,
+                _response_snippet(chunk_text),
+            )
+            for single_year in year_chunk:
+                time.sleep(self.delay)
+                sy_text = self.execute_query(state_fips, [single_year])
+                sy_text = self._retry_single_year_if_needed(
+                    state_fips,
+                    state_name,
+                    single_year,
+                    sy_text,
+                    error_context=(
+                        f"Failed to query {state_name} even for single year "
+                        f"{single_year}"),
+                )
+                chunk_results.append((single_year, sy_text))
 
         return chunk_results
 
@@ -661,15 +656,13 @@ def save_tsv_as_csv(raw_tsv: str, output_filepath: str) -> int:
             if not row:
                 continue
             # Stop at metadata notes footer
-            if row[0].startswith("---") or (len(row) > 1 and
-                                            row[1].startswith("---")):
+            if any(cell.startswith("---") for cell in row[:2]):
                 break
             csv_writer.writerow(row)
             row_count += 1
 
     if row_count <= 1:
-        if os.path.exists(temp_filepath):
-            os.remove(temp_filepath)
+        Path(temp_filepath).unlink(missing_ok=True)
         raise ValueError(
             f"No data rows found in TSV response for {output_filepath} "
             f"(row_count={row_count}).")
@@ -690,39 +683,39 @@ def is_state_downloaded(output_dir: str,
     # Verify that all found files are non-empty (> 100 bytes)
     if not all(f.stat().st_size > 100 for f in matches):
         return False
-    if years:
-        covered_years = set()
-        for f in matches:
-            name = f.stem
-            parts = name.split("_")
-            if len(parts) == 3:
-                try:
-                    with open(f, mode="r", encoding="utf-8",
-                              errors="replace") as fh:
-                        reader = csv.reader(fh)
-                        header = next(reader, None)
-                        if header:
-                            year_idx = header.index(
-                                "Year") if "Year" in header else 1
-                            for row in reader:
-                                if len(row
-                                      ) > year_idx and row[year_idx] in years:
-                                    covered_years.add(row[year_idx])
-                                    if all(y in covered_years for y in years):
-                                        break
-                except Exception:
-                    pass
-            elif len(parts) == 4:
-                covered_years.add(parts[3])
-            elif len(parts) == 5:
-                try:
-                    start, end = int(parts[3]), int(parts[4])
-                    for y in range(start, end + 1):
-                        covered_years.add(str(y))
-                except ValueError:
-                    pass
-        return all(y in covered_years for y in years)
-    return True
+    if not years:
+        return True
+
+    requested_years = set(years)
+    covered_years = set()
+    for f in matches:
+        parts = f.stem.split("_")
+        if len(parts) == 3:
+            try:
+                with open(f, mode="r", encoding="utf-8",
+                          errors="replace") as fh:
+                    reader = csv.reader(fh)
+                    header = next(reader, None)
+                    if not header:
+                        continue
+                    year_idx = (header.index("Year") if "Year" in header else 1)
+                    for row in reader:
+                        if (len(row) > year_idx and
+                                row[year_idx] in requested_years):
+                            covered_years.add(row[year_idx])
+                            if requested_years.issubset(covered_years):
+                                break
+            except Exception:
+                pass
+        elif len(parts) == 4:
+            covered_years.add(parts[3])
+        elif len(parts) == 5:
+            try:
+                start, end = int(parts[3]), int(parts[4])
+                covered_years.update(map(str, range(start, end + 1)))
+            except ValueError:
+                pass
+    return requested_years.issubset(covered_years)
 
 
 def download_single_race_data(
@@ -742,12 +735,16 @@ def download_single_race_data(
 
     # Intersect requested years with published years on CDC WONDER to prevent HTTP 500
     if downloader.available_years:
-        valid_years = [y for y in years if y in downloader.available_years]
+        available = set(downloader.available_years)
+        valid_years: List[str] = []
+        skipped: List[str] = []
+        for y in years:
+            if y in available:
+                valid_years.append(y)
+            else:
+                skipped.append(y)
         if valid_years:
-            if len(valid_years) < len(years):
-                skipped = [
-                    y for y in years if y not in downloader.available_years
-                ]
+            if skipped:
                 logging.info(
                     "Skipping years not yet published in CDC WONDER: %s (querying: %s)",
                     skipped, valid_years)
