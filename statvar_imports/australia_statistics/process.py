@@ -14,10 +14,12 @@
 # limitations under the License.
 """Preprocesses raw ABS SDMX CSVs and Excel workbooks into a unified staged CSV."""
 
+from collections.abc import Iterator
 import csv
 import glob
 import io
 import os
+import pathlib
 import re
 import tempfile
 from typing import Any
@@ -176,6 +178,25 @@ INCOME_LABELS = {
     '90th (P90)',
 }
 
+_CENSUS_2021_SEX_COLS = ((2, 'Males'), (3, 'Females'), (4, 'Persons'))
+
+_RECENT_LE_TABLE_REGIONS = {
+    1: 'NSW',
+    2: 'VIC',
+    3: 'QLD',
+    4: 'SA',
+    5: 'WA',
+    6: 'TAS',
+    7: 'NT',
+    8: 'ACT',
+    9: 'AUS',
+}
+
+
+def _cell_text(ws: Any, row: int, col: int) -> str:
+    """Returns stripped text from an openpyxl worksheet cell."""
+    return str(ws.cell(row, col).value or '').strip()
+
 
 def _format_number(val: Any, precision: int = 4) -> str:
     """Formats numeric values cleanly without trailing zeroes."""
@@ -248,71 +269,43 @@ def parse_sdmx_erp_q_csv(csv_text: str) -> list[dict[str, str]]:
     return rows
 
 
+def _build_census_2021_sex_rows(
+    ws: Any,
+    row_idx: int,
+    suffix: str,
+    region: str,
+) -> list[dict[str, str]]:
+    """Builds 2021 Census Males/Females/Persons rows for one worksheet row."""
+    rows: list[dict[str, str]] = []
+    for col_idx, sex in _CENSUS_2021_SEX_COLS:
+        val = ws.cell(row_idx, col_idx).value
+        if val is not None:
+            rows.append(
+                _make_row('2021', f'POP_{sex}_{suffix}', region, str(int(val))))
+    return rows
+
+
 def parse_census_2021_population_xlsx(
     xlsx_bytes: bytes,) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Parses 2021 Census Population data summary.xlsx (Table 1 and Table 3)."""
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+
     gender_rows: list[dict[str, str]] = []
     ws1 = wb['Table 1']
     for r in range(1, ws1.max_row + 1):
-        state_name = str(ws1.cell(r, 1).value or '').strip()
+        state_name = _cell_text(ws1, r, 1)
         if state_name in STATE_NAMES:
-            male_v = ws1.cell(r, 2).value
-            female_v = ws1.cell(r, 3).value
-            total_v = ws1.cell(r, 4).value
-            if male_v is not None:
-                gender_rows.append(
-                    _make_row('2021', 'POP_Males_Total', state_name,
-                              str(int(male_v))))
-            if female_v is not None:
-                gender_rows.append(
-                    _make_row(
-                        '2021',
-                        'POP_Females_Total',
-                        state_name,
-                        str(int(female_v)),
-                    ))
-            if total_v is not None:
-                gender_rows.append(
-                    _make_row(
-                        '2021',
-                        'POP_Persons_Total',
-                        state_name,
-                        str(int(total_v)),
-                    ))
+            gender_rows.extend(
+                _build_census_2021_sex_rows(ws1, r, 'Total', state_name))
 
     agegrp_rows: list[dict[str, str]] = []
     ws3 = wb['Table 3']
     for r in range(1, ws3.max_row + 1):
-        age_lbl = str(ws3.cell(r, 1).value or '').strip()
+        age_lbl = _cell_text(ws3, r, 1)
         if age_lbl in HIST_AGE_LABELS:
-            male_v = ws3.cell(r, 2).value
-            female_v = ws3.cell(r, 3).value
-            total_v = ws3.cell(r, 4).value
-            if male_v is not None:
-                agegrp_rows.append(
-                    _make_row(
-                        '2021',
-                        f'POP_Males_{age_lbl}',
-                        'AUS',
-                        str(int(male_v)),
-                    ))
-            if female_v is not None:
-                agegrp_rows.append(
-                    _make_row(
-                        '2021',
-                        f'POP_Females_{age_lbl}',
-                        'AUS',
-                        str(int(female_v)),
-                    ))
-            if total_v is not None:
-                agegrp_rows.append(
-                    _make_row(
-                        '2021',
-                        f'POP_Persons_{age_lbl}',
-                        'AUS',
-                        str(int(total_v)),
-                    ))
+            agegrp_rows.extend(
+                _build_census_2021_sex_rows(ws3, r, age_lbl, 'AUS'))
+
     return gender_rows, agegrp_rows
 
 
@@ -379,8 +372,8 @@ def parse_health_2021_xlsx(
     ws1 = wb['Table 1']
     col_ages: dict[int, str] = {}
     for c in range(2, 21):
-        top = str(ws1.cell(11, c).value or '').strip()
-        bot = str(ws1.cell(12, c).value or '').strip()
+        top = _cell_text(ws1, 11, c)
+        bot = _cell_text(ws1, 12, c)
         combined = f'{top} {bot}'.strip()
         if combined.startswith('Total'):
             col_ages[c] = 'Total'
@@ -390,11 +383,11 @@ def parse_health_2021_xlsx(
     national_rows: list[dict[str, str]] = []
     sec_gender: str | None = None
     for r in range(13, ws1.max_row + 1):
-        sec_hdr = str(ws1.cell(r, 2).value or '').strip()
+        sec_hdr = _cell_text(ws1, r, 2)
         if sec_hdr in ('MALES', 'FEMALES', 'PERSONS'):
             sec_gender = sec_hdr
             continue
-        cond_lbl = str(ws1.cell(r, 1).value or '').strip()
+        cond_lbl = _cell_text(ws1, r, 1)
         if cond_lbl in HEALTH_CONDITIONS and sec_gender is not None:
             for c, age_lbl in col_ages.items():
                 val = ws1.cell(r, c).value
@@ -420,7 +413,7 @@ def parse_health_2021_xlsx(
     }
     state_rows: list[dict[str, str]] = []
     for r in range(13, ws3.max_row + 1):
-        cond_lbl = str(ws3.cell(r, 1).value or '').strip()
+        cond_lbl = _cell_text(ws3, r, 1)
         if cond_lbl in HEALTH_CONDITIONS:
             indicator_cd = f'HEALTH_Total_{cond_lbl}'
             for c, reg_cd in col_regions.items():
@@ -438,7 +431,7 @@ def parse_household_income_xlsx(xlsx_bytes: bytes) -> list[dict[str, str]]:
     ws = wb['Table 1.1']
     col_years: dict[int, str] = {}
     for c in range(3, ws.max_column + 1):
-        hdr = str(ws.cell(5, c).value or '').strip()
+        hdr = _cell_text(ws, 5, c)
         if hdr:
             norm = hdr.replace('\u2013', '-').replace('\u2014', '-')
             if '-' in norm:
@@ -448,13 +441,11 @@ def parse_household_income_xlsx(xlsx_bytes: bytes) -> list[dict[str, str]]:
                 col_years[c] = year
 
     rows: list[dict[str, str]] = []
-    in_income_section = True
     for r in range(6, ws.max_row + 1):
-        lbl = str(ws.cell(r, 1).value or '').strip()
+        lbl = _cell_text(ws, r, 1)
         if lbl == 'Income share':
-            in_income_section = False
             break
-        if in_income_section and lbl in INCOME_LABELS:
+        if lbl in INCOME_LABELS:
             indicator_cd = f'INC_{lbl}'
             for c, yr in col_years.items():
                 val = ws.cell(r, c).value
@@ -521,7 +512,7 @@ def parse_historical_life_expectancy_xls(
         }
         for r in range(6, sh.nrows):
             age_v = sh.cell_value(r, 0)
-            if age_v == '' or not isinstance(age_v, (int, float)):
+            if not isinstance(age_v, (int, float)):
                 continue
             age = int(round(age_v))
             if 1 <= age <= 99:
@@ -540,118 +531,82 @@ def parse_historical_life_expectancy_xls(
     return age_rows, state_rows
 
 
+def _recent_le_sheet_name(sheet_names: set[str], idx: int) -> str:
+    """Returns the preferred ABS Life Tables sheet name for a table index."""
+    preferred = f'Table_1.{idx}'
+    if preferred in sheet_names:
+        return preferred
+    return f'Table {idx}'
+
+
+def _iter_recent_le_rows(
+    file_bytes: bytes,
+    ext: str,
+) -> Iterator[tuple[str, int | float, Any, Any]]:
+    """Yields (region_cd, age_v, male_ex, female_ex) from Life Tables sheets."""
+    if ext == 'xls':
+        wb = xlrd.open_workbook(file_contents=file_bytes)
+        sheet_names = set(wb.sheet_names())
+        for idx, reg_cd in _RECENT_LE_TABLE_REGIONS.items():
+            sh = wb.sheet_by_name(_recent_le_sheet_name(sheet_names, idx))
+            for r in range(6, sh.nrows):
+                age_v = sh.cell_value(r, 0)
+                if not isinstance(age_v, (int, float)):
+                    continue
+                male_ex = sh.cell_value(r, 4)
+                female_ex = sh.cell_value(r, 8)
+                yield (
+                    reg_cd,
+                    age_v,
+                    None if male_ex == '' else male_ex,
+                    None if female_ex == '' else female_ex,
+                )
+        return
+
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    sheet_names = set(wb.sheetnames)
+    for idx, reg_cd in _RECENT_LE_TABLE_REGIONS.items():
+        sh = wb[_recent_le_sheet_name(sheet_names, idx)]
+        for r in range(6, sh.max_row + 1):
+            age_v = sh.cell(r, 1).value
+            if not isinstance(age_v, (int, float)):
+                continue
+            yield (
+                reg_cd,
+                age_v,
+                sh.cell(r, 5).value,
+                sh.cell(r, 9).value,
+            )
+
+
 def parse_recent_life_expectancy_workbook(
-        file_bytes: bytes, ext: str,
-        end_year: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    file_bytes: bytes,
+    ext: str,
+    end_year: str,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Parses a recent ABS Life Tables workbook (3302055001DO001_YYYYYYYY)."""
-    table_idx_to_region = {
-        1: 'NSW',
-        2: 'VIC',
-        3: 'QLD',
-        4: 'SA',
-        5: 'WA',
-        6: 'TAS',
-        7: 'NT',
-        8: 'ACT',
-        9: 'AUS',
-    }
     age_rows: list[dict[str, str]] = []
     state_rows: list[dict[str, str]] = []
 
-    if ext == 'xls':
-        wb = xlrd.open_workbook(file_contents=file_bytes)
-        for idx, reg_cd in table_idx_to_region.items():
-            sname = (f'Table_1.{idx}' if f'Table_1.{idx}' in wb.sheet_names()
-                     else f'Table {idx}')
-            sh = wb.sheet_by_name(sname)
-            for r in range(6, sh.nrows):
-                age_v = sh.cell_value(r, 0)
-                if age_v == '' or not isinstance(age_v, (int, float)):
-                    continue
-                age = int(round(age_v))
-                male_ex = sh.cell_value(r, 4)
-                female_ex = sh.cell_value(r, 8)
-                if age == 0:
-                    if male_ex != '':
-                        state_rows.append(
-                            _make_row(
-                                end_year,
-                                'LE_Males_0',
-                                reg_cd,
-                                _format_number(male_ex, precision=2),
-                            ))
-                    if female_ex != '':
-                        state_rows.append(
-                            _make_row(
-                                end_year,
-                                'LE_Females_0',
-                                reg_cd,
-                                _format_number(female_ex, precision=2),
-                            ))
-                elif reg_cd == 'AUS' and 1 <= age <= 99:
-                    if male_ex != '':
-                        age_rows.append(
-                            _make_row(
-                                end_year,
-                                f'LE_Males_{age}',
-                                'AUS',
-                                _format_number(male_ex, precision=2),
-                            ))
-                    if female_ex != '':
-                        age_rows.append(
-                            _make_row(
-                                end_year,
-                                f'LE_Females_{age}',
-                                'AUS',
-                                _format_number(female_ex, precision=2),
-                            ))
-    else:
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        for idx, reg_cd in table_idx_to_region.items():
-            sname = (f'Table_1.{idx}'
-                     if f'Table_1.{idx}' in wb.sheetnames else f'Table {idx}')
-            sh = wb[sname]
-            for r in range(6, sh.max_row + 1):
-                age_v = sh.cell(r, 1).value
-                if age_v is None or not isinstance(age_v, (int, float)):
-                    continue
-                age = int(round(age_v))
-                male_ex = sh.cell(r, 5).value
-                female_ex = sh.cell(r, 9).value
-                if age == 0:
-                    if male_ex is not None:
-                        state_rows.append(
-                            _make_row(
-                                end_year,
-                                'LE_Males_0',
-                                reg_cd,
-                                _format_number(male_ex, precision=2),
-                            ))
-                    if female_ex is not None:
-                        state_rows.append(
-                            _make_row(
-                                end_year,
-                                'LE_Females_0',
-                                reg_cd,
-                                _format_number(female_ex, precision=2),
-                            ))
-                elif reg_cd == 'AUS' and 1 <= age <= 99:
-                    if male_ex is not None:
-                        age_rows.append(
-                            _make_row(
-                                end_year,
-                                f'LE_Males_{age}',
-                                'AUS',
-                                _format_number(male_ex, precision=2),
-                            ))
-                    if female_ex is not None:
-                        age_rows.append(
-                            _make_row(
-                                end_year,
-                                f'LE_Females_{age}',
-                                'AUS',
-                                _format_number(female_ex, precision=2),
-                            ))
+    for reg_cd, age_v, male_ex, female_ex in _iter_recent_le_rows(
+            file_bytes, ext):
+        age = int(round(age_v))
+        if age == 0:
+            target_rows = state_rows
+        elif reg_cd == 'AUS' and 1 <= age <= 99:
+            target_rows = age_rows
+        else:
+            continue
+        for gender, val in (('Males', male_ex), ('Females', female_ex)):
+            if val is not None:
+                target_rows.append(
+                    _make_row(
+                        end_year,
+                        f'LE_{gender}_{age}',
+                        reg_cd,
+                        _format_number(val, precision=2),
+                    ))
+
     return age_rows, state_rows
 
 
@@ -731,38 +686,43 @@ def _collect_staged_rows(raw_files: list[str]) -> list[dict[str, str]]:
 
     # 2. Labour Force SDMX CSV
     if 'abs_lf_sdmx.csv' in by_name:
-        with open(by_name['abs_lf_sdmx.csv'], 'r', encoding='utf-8') as f:
-            rows.extend(parse_sdmx_labour_force_csv(f.read()))
+        lf_csv = pathlib.Path(
+            by_name['abs_lf_sdmx.csv']).read_text(encoding='utf-8')
+        rows.extend(parse_sdmx_labour_force_csv(lf_csv))
 
     # 3. 2021 Census Population Excel workbook
     if 'population_data_summary_2021.xlsx' in by_name:
-        with open(by_name['population_data_summary_2021.xlsx'], 'rb') as f:
-            g_2021, a_2021 = parse_census_2021_population_xlsx(f.read())
+        g_2021, a_2021 = parse_census_2021_population_xlsx(
+            pathlib.Path(
+                by_name['population_data_summary_2021.xlsx']).read_bytes())
         rows.extend(g_2021)
         rows.extend(a_2021)
 
     # 4. Historical Population (.xls) + Quarterly ERP SDMX (.csv)
     if 'historical_population_2016.xls' in by_name:
-        with open(by_name['historical_population_2016.xls'], 'rb') as f:
-            p1, p2, p_states = parse_historical_population_xls(f.read())
+        p1, p2, p_states = parse_historical_population_xls(
+            pathlib.Path(
+                by_name['historical_population_2016.xls']).read_bytes())
         rows.extend(p1)
         rows.extend(p2)
         rows.extend(p_states)
     if 'abs_erp_q_sdmx.csv' in by_name:
-        with open(by_name['abs_erp_q_sdmx.csv'], 'r', encoding='utf-8') as f:
-            rows.extend(parse_sdmx_erp_q_csv(f.read()))
+        erp_csv = pathlib.Path(
+            by_name['abs_erp_q_sdmx.csv']).read_text(encoding='utf-8')
+        rows.extend(parse_sdmx_erp_q_csv(erp_csv))
 
     # 5. 2021 Census Health Conditions Excel workbook
     if 'health_data_summary_2021.xlsx' in by_name:
-        with open(by_name['health_data_summary_2021.xlsx'], 'rb') as f:
-            nat_health, state_health = parse_health_2021_xlsx(f.read())
+        nat_health, state_health = parse_health_2021_xlsx(
+            pathlib.Path(by_name['health_data_summary_2021.xlsx']).read_bytes())
         rows.extend(nat_health)
         rows.extend(state_health)
 
     # 6. Historical + Recent Life Expectancy workbooks
     if 'historical_life_expectancy_2016.xls' in by_name:
-        with open(by_name['historical_life_expectancy_2016.xls'], 'rb') as f:
-            h_age, h_state = parse_historical_life_expectancy_xls(f.read())
+        h_age, h_state = parse_historical_life_expectancy_xls(
+            pathlib.Path(
+                by_name['historical_life_expectancy_2016.xls']).read_bytes())
         rows.extend(h_age)
         rows.extend(h_state)
 
@@ -771,16 +731,17 @@ def _collect_staged_rows(raw_files: list[str]) -> list[dict[str, str]]:
         m = le_pattern.match(fname)
         if m:
             end_yr, ext = m.group(1), m.group(2)
-            with open(by_name[fname], 'rb') as f:
-                r_age, r_state = parse_recent_life_expectancy_workbook(
-                    f.read(), ext, end_yr)
+            r_age, r_state = parse_recent_life_expectancy_workbook(
+                pathlib.Path(by_name[fname]).read_bytes(), ext, end_yr)
             rows.extend(r_age)
             rows.extend(r_state)
 
     # 7. Weekly Household Income Excel workbook
     if 'household_income_2019_20.xlsx' in by_name:
-        with open(by_name['household_income_2019_20.xlsx'], 'rb') as f:
-            rows.extend(parse_household_income_xlsx(f.read()))
+        rows.extend(
+            parse_household_income_xlsx(
+                pathlib.Path(
+                    by_name['household_income_2019_20.xlsx']).read_bytes()))
 
     return rows
 
