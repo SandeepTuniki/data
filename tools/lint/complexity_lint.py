@@ -157,7 +157,6 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
         'scripts/floods/dynamicworld_floods/download_script.py',
         'scripts/us_census/api_utils/census_api_config_fetcher.py',
         'statvar_imports/india_nhm/preprocess.py',
-        'statvar_imports/indonesia_census/health/download.py',
         'tools/statvar_importer/place/place_resolver.py',
     ),
     225: (
