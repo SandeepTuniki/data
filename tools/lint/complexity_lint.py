@@ -134,10 +134,7 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
     600: ('tools/statvar_importer/stat_var_processor.py',),
     450: ('util/file_sharder.py',),
     400: ('statvar_imports/indonesia_census/education/download.py',),
-    375: (
-        'statvar_imports/india_rbistatedomesticproduct/rbi_sdp_preprocess.py',
-        'statvar_imports/us_cdc/cdc_mortality/download.py',
-    ),
+    375: ('statvar_imports/us_cdc/cdc_mortality/download.py',),
     350: (
         'scripts/earthengine/process_events.py',
         'statvar_imports/us_cdc/mortality_underlying_cause/download.py',
