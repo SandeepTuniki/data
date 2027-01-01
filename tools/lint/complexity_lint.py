@@ -143,10 +143,7 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
         'statvar_imports/israel_census/download_script.py',
         'statvar_imports/us_cdc/mortality_underlying_cause/download.py',
     ),
-    300: (
-        'statvar_imports/southkorea_statistics/kosis_download.py',
-        'tools/statvar_importer/mcf_file_util.py',
-    ),
+    300: ('tools/statvar_importer/mcf_file_util.py',),
     275: (
         'util/file_dict_io/sharded_io.py',
         'util/file_util.py',
@@ -171,6 +168,7 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
         'statvar_imports/dartmouth_atlas_medicare/consolidate_historical.py',
         'statvar_imports/india_mospi/india_national_accounts_statistics/download.py',
         'statvar_imports/opendataforafrica/egypt_census/convert_sdmx_xml_to_csv_test.py',
+        'statvar_imports/southkorea_statistics/kosis_download.py',
         'statvar_imports/sweden_census/demographic/download_demographic.py',
         'tools/lint/provenance_mcf_lint.py',
     ),
