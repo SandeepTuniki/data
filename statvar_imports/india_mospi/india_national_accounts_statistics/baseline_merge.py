@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Legacy 2026-02-02 MoSPI NAS baseline loading, repair, conversion, and merge.
+"""Baseline 2026-02-02 MoSPI NAS loading, repair, conversion, and merge.
 
 Loads the 9 unmodified 2026-02-02 production CSVs (repairing the
 GSDP_CONSTANT.csv Ladakh/Puducherry misattribution bug in memory), converts
@@ -173,7 +173,7 @@ _GVA_STATVAR_BASE_MAP: dict[str, tuple[str, str]] = {
         ('constant_price', 'Other Services'),
 }
 
-# Maps legacy GVA StatVar DCIDs whose industry label differs between headline
+# Maps baseline GVA StatVar DCIDs whose industry label differs between headline
 # and revised estimates: sv -> (price_col, headline_industry, revised_industry).
 _GVA_HEADLINE_SENSITIVE_MAP: dict[str, tuple[str, str, str]] = {
     'Nominal_Amount_EconomicActivity_GrossValueAdded_FinanceService': (
@@ -200,7 +200,7 @@ _GVA_HEADLINE_SENSITIVE_MAP: dict[str, tuple[str, str, str]] = {
         ),
 }
 
-# Maps legacy GSDP StatVar DCID -> (stream_key, price_col, indicator, unit).
+# Maps baseline GSDP StatVar DCID -> (stream_key, price_col, indicator, unit).
 _GSDP_STATVAR_SPEC: dict[str, tuple[str, str, str, str]] = {
     'Amount_EconomicActivity_GrossDomesticProduction_Nominal': (
         'gsdp',

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Streaming readers for legacy Dartmouth Atlas TFRecord and text MCF files.
+"""Streaming readers for historical Dartmouth Atlas TFRecord and text MCF files.
 
 Decodes resolved StatVarObservation records from gzip or plain TFRecords
 containing serialized datacommons.proto.MCFOptimizedGraph messages, as well as

@@ -641,7 +641,7 @@ def _read_csv_if_exists(path: str) -> pd.DataFrame | None:
     return pd.read_csv(path, dtype=str, keep_default_na=False)
 
 
-# Re-exported legacy baseline & merge helpers (defined in baseline_merge.py).
+# Re-exported baseline & merge helpers (defined in baseline_merge.py).
 end_year_to_fiscal_year = baseline_merge.end_year_to_fiscal_year
 load_dcid_to_place_name = baseline_merge.load_dcid_to_place_name
 load_place_name_canonicalizer = baseline_merge.load_place_name_canonicalizer
