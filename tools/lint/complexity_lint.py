@@ -144,7 +144,6 @@ EXEMPTED_FILES_BY_CAP: Mapping[int, tuple[str, ...]] = MappingProxyType({
         'statvar_imports/us_cdc/mortality_underlying_cause/download.py',
     ),
     300: (
-        'statvar_imports/israel_census/preprocess.py',
         'statvar_imports/southkorea_statistics/kosis_download.py',
         'tools/statvar_importer/mcf_file_util.py',
     ),
