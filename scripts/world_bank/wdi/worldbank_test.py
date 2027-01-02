@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import io
 import os
+import tempfile
 import unittest
 from unittest import mock
 import zipfile
@@ -28,14 +30,6 @@ from scripts.world_bank.wdi.worldbank import process
 from scripts.world_bank.wdi.worldbank import read_worldbank
 
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_PATH = "test_data/output"
-if not os.path.exists(
-        os.path.join(_MODULE_DIR, OUTPUT_PATH, "output_generated.csv")):
-    os.makedirs(os.path.join(_MODULE_DIR, OUTPUT_PATH), exist_ok=True)
-GENERATED_CSV_PATH = os.path.join(_MODULE_DIR, OUTPUT_PATH,
-                                  "output_generated.csv")
-GENERATED_TMCF_PATH = os.path.join(_MODULE_DIR, OUTPUT_PATH,
-                                   "output_generated.tmcf")
 EXPECTED_CSV_PATH = os.path.join(
     _MODULE_DIR, 'test_data/expected_ouput/expected_output.csv')
 EXPECTED_TMCF_PATH = os.path.join(
@@ -74,19 +68,27 @@ class WDITest(unittest.TestCase):
         indicator_codes = pd.read_csv(os.path.join(
             _MODULE_DIR, "schema_csvs", "WorldBankIndicators_prod.csv"),
                                       dtype=str)
-        outputGenerated = process(indicator_codes,
-                                  worldbank_dataframe,
-                                  saveOutput=False)
-        outputGenerated.to_csv(GENERATED_CSV_PATH)
-        GENERATED_OUTPUT_CSV = pd.read_csv(GENERATED_CSV_PATH)
-        self.assertTrue(GENERATED_OUTPUT_CSV.equals(EXPECTED_OUTPUT_CSV))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            generated_csv_path = os.path.join(tmp_dir, "output_generated.csv")
+            generated_tmcf_path = os.path.join(tmp_dir, "test_data", "output",
+                                               "output_generated.tmcf")
+            with contextlib.chdir(tmp_dir), mock.patch.object(
+                    worldbank, "_MODULE_DIR", tmp_dir):
+                output_generated = process(indicator_codes,
+                                           worldbank_dataframe.copy(),
+                                           saveOutput=False)
+            output_generated.to_csv(generated_csv_path)
+            generated_output_csv = pd.read_csv(generated_csv_path)
+            self.assertTrue(generated_output_csv.equals(EXPECTED_OUTPUT_CSV))
 
-        with open(EXPECTED_TMCF_PATH, encoding="UTF-8") as expected_tmcf_file:
-            expected_tmcf_data = expected_tmcf_file.read()
-        with open(GENERATED_TMCF_PATH, encoding="UTF-8") as generated_tmcf_file:
-            generated_tmcf_data = generated_tmcf_file.read()
-        self.assertEqual(expected_tmcf_data.strip(),
-                         generated_tmcf_data.strip())
+            with open(EXPECTED_TMCF_PATH,
+                      encoding="UTF-8") as expected_tmcf_file:
+                expected_tmcf_data = expected_tmcf_file.read()
+            with open(generated_tmcf_path,
+                      encoding="UTF-8") as generated_tmcf_file:
+                generated_tmcf_data = generated_tmcf_file.read()
+            self.assertEqual(expected_tmcf_data.strip(),
+                             generated_tmcf_data.strip())
 
     def test_merge_historical_data(self):
         fresh_df = pd.DataFrame({

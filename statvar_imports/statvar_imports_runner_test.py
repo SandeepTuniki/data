@@ -91,6 +91,73 @@ class StatVarImportsHarnessTest(unittest.TestCase):
         self.assertIn({parent, parent_2, nested}, group_sets)
         self.assertIn({sibling}, group_sets)
 
+    def test_count_config_tests_handles_lists_dicts_malformed_and_missing(self):
+        cases = [
+            ('list_multiple', '[{"a": 1}, {"a": 2}, {"a": 3}]', 3),
+            ('list_empty', '[]', 0),
+            ('single_dict', '{"test_name": "only_one"}', 1),
+            ('scalar_string', '"not_a_collection"', 0),
+            ('scalar_null', 'null', 0),
+            ('malformed_json', '{not valid json', 0),
+        ]
+        for case_name, content, expected in cases:
+            with self.subTest(case=case_name):
+                path = self._write_file(f'count_{case_name}/config.json',
+                                        content)
+                self.assertEqual(statvar_imports_test._count_config_tests(path),
+                                 expected)
+
+        missing_path = os.path.join(self._root, 'missing', 'config.json')
+        self.assertEqual(statvar_imports_test._count_config_tests(missing_path),
+                         0)
+
+    def test_run_test_configs_schedules_heavier_groups_first(self):
+        light_a = self._write_file('light_a/statvar_test_config.json', '[{}]')
+        light_d = self._write_file('light_d/statvar_test_config.json',
+                                   '[{}, {}]')
+        medium_b_1 = self._write_file('medium_b/statvar_test_config.json',
+                                      '[{}, {}]')
+        medium_b_2 = self._write_file('medium_b/statvar_test_config_alt.json',
+                                      '[{}, {}]')
+        heavy_c = self._write_file('heavy_c/statvar_test_config.json',
+                                   '[{}, {}, {}, {}, {}]')
+        malformed_e = self._write_file('malformed_e/statvar_test_config.json',
+                                       '{broken')
+        single_dict_f = self._write_file(
+            'single_dict_f/statvar_test_config.json', '{"test": 1}')
+
+        # Deliberately pass configs lightest-first; medium_b combines 2+2=4.
+        test_configs = [
+            malformed_e,
+            light_a,
+            single_dict_f,
+            light_d,
+            medium_b_1,
+            medium_b_2,
+            heavy_c,
+        ]
+        executed = []
+
+        def fake_run_test_config(config, *_args, **_kwargs):
+            executed.append(config)
+            return {'status': 'PASS', 'config': config}
+
+        with mock.patch.object(statvar_imports_test,
+                               'run_test_config',
+                               side_effect=fake_run_test_config):
+            results = statvar_imports_test.run_test_configs(test_configs,
+                                                            num_workers=1)
+
+        # Heaviest group first: heavy_c (5), medium_b (2+2=4), light_d (2),
+        # then 1-test groups (light_a, single_dict_f), then malformed_e (0).
+        self.assertEqual(executed[0], heavy_c)
+        self.assertEqual(set(executed[1:3]), {medium_b_1, medium_b_2})
+        self.assertEqual(executed[3], light_d)
+        self.assertEqual(set(executed[4:6]), {light_a, single_dict_f})
+        self.assertEqual(executed[6], malformed_e)
+        # Returned dict preserves caller's test_configs order.
+        self.assertEqual(list(results.keys()), test_configs)
+
     def test_get_env_number_and_num_workers(self):
         with mock.patch.dict(os.environ, {'TEST_NUM': '4'}):
             self.assertEqual(

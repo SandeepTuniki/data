@@ -182,7 +182,7 @@ function run_py_test {
   fi
   setup_python
   echo "#### Testing Python code in $1"
-  python3 -m unittest discover -v -s $1 -p *_test.py >/dev/null
+  python3 -m unittest discover -v -s "$1" -p '*_test.py' >/dev/null
 }
 
 function run_all_py_tests {

@@ -56,6 +56,4 @@ class GenerateTest(unittest.TestCase):
                     with open(os.path.join(tmp_dir, f)) as gotf:
                         got = gotf.read()
                         want = wantf.read()
-                        with open('/tmp/bg.geojson', 'w') as text_file:
-                            text_file.write(got)
                         self.assertEqual(got, want)

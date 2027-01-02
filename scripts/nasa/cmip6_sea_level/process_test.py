@@ -55,7 +55,9 @@ class ProcessTest(unittest.TestCase):
                                        'sea_level_stat_vars.mcf')) as gotf:
                     self.assertEqual(gotf.read(), wantf.read())
 
-    @unittest.SkipTest
+    @unittest.skip(
+        'Expected CSV float formatting differs under newer xarray/pandas '
+        'versions (see #1260).')
     def test_stat(self):
         self.maxDiff = None
         input_pattern = os.path.join(_TESTDIR, 'input/*.nc')

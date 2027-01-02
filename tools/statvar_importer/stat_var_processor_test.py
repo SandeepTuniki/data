@@ -130,7 +130,6 @@ class TestStatVarProcessor(unittest.TestCase):
     def process_file(self, file_prefix: str):
         test_name = os.path.basename(file_prefix)
         with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_dir = '/tmp/unittest'
             test_output = os.path.join(tmp_dir, f'{test_name}_output')
             test_config = os.path.join(_SCRIPT_DIR, f'{file_prefix}_config.py')
             test_pv_maps = [
@@ -156,8 +155,6 @@ class TestStatVarProcessor(unittest.TestCase):
                 output_files[test_output +
                              output_file] = (expected_test_output + output_file)
             self.compare_files(output_files)
-            # for file in output_files.keys():
-            #    os.remove(file)
 
     # Test processing of sample files.
     def test_process(self):

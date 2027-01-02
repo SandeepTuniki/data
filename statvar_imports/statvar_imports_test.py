@@ -126,6 +126,20 @@ def _snapshot_files(root_dir: str) -> dict[str, tuple[int, int]]:
     return files
 
 
+def _count_config_tests(config_path: str) -> int:
+    """Returns the number of subtests declared in a config file, or 0 on error."""
+    try:
+        with open(config_path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        return 1
+    return 0
+
+
 def _group_configs_by_dir(test_configs: list[str]) -> list[list[str]]:
     """Groups configs sharing the same or ancestor/descendant import folders."""
     configs_by_dir: dict[str, list[str]] = {}
@@ -324,6 +338,12 @@ def run_test_configs(test_configs: list[str],
     # Group configs sharing an import directory (or ancestor/descendant folders)
     # so they run sequentially and don't race on _snapshot_files(import_dir).
     groups = _group_configs_by_dir(test_configs)
+    # Schedule heavier groups first (longest-processing-time heuristic) to
+    # reduce tail latency when running in parallel.
+    groups.sort(
+        key=lambda group: sum(_count_config_tests(cfg) for cfg in group),
+        reverse=True,
+    )
     if not num_workers:
         num_workers = get_num_workers(len(groups))
 
