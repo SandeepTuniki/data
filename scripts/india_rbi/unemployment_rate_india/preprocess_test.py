@@ -15,7 +15,7 @@
 import os
 import unittest
 
-from india_rbi.unemployment_rate_india.preprocess import UnempolymentRateIndiaLoader
+from scripts.india_rbi.unemployment_rate_india.preprocess import UnempolymentRateIndiaLoader
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

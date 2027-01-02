@@ -18,8 +18,9 @@ __author__ = ["Thejesh GN <i@thejeshgn.com>"]
 import os
 from os import path
 
-from india.geo.states import IndiaStatesMapper
 import pandas as pd
+
+from scripts.india.geo.states import IndiaStatesMapper
 
 DATASETS = [{
     "period": "2017-07",

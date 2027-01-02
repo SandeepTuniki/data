@@ -16,7 +16,8 @@
 import unittest
 
 from absl import app
-import ngram_matcher
+
+from tools.statvar_importer import ngram_matcher
 
 
 class NgramMatcherTest(unittest.TestCase):

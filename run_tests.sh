@@ -16,11 +16,6 @@
 
 set -e
 
-# Top-level folders whose unit tests are run with `unittest discover`.
-# Lint and format checks run on the whole repo instead (see run_py_lint_*), so
-# new Python folders are checked without having to be added here.
-PYTHON_FOLDERS="util/ tools/ import-automation/executor import-automation/workflow scripts/ agents/common/ statvar_imports/"
-
 # Allow overriding via environment; default to false when unset.
 PYTHON_REQUIREMENTS_INSTALLED="${PYTHON_REQUIREMENTS_INSTALLED:-false}"
 REQUIRE_SCC="${REQUIRE_SCC:-false}"
@@ -173,32 +168,37 @@ function run_py_lint_test {
   fi
 }
 
-# Run Python tests. Requires folder to run tests in specified in $1.
+# Run Python tests for a specified file or folder ($1).
 function run_py_test {
   if [ $# -eq 0 ]
   then
-    echo "Please specify a folder to run tests in"
+    echo "Please specify a file or folder to run tests in"
     exit 1
   fi
   setup_python
   echo "#### Testing Python code in $1"
-  python3 -m unittest discover -v -s "$1" -p '*_test.py' >/dev/null
+  python3 tools/testing/run_py_tests.py "$1"
 }
 
 function run_all_py_tests {
-  for FOLDER in $PYTHON_FOLDERS
-  do
-    run_py_test $FOLDER
-  done
+  setup_python
+  python3 tools/testing/run_py_tests.py
+}
+
+function run_statvar_import_tests {
+  setup_python
+  echo "#### Running StatVar import regression tests"
+  python3 -m pytest -s statvar_imports/statvar_imports_test.py
 }
 
 function help {
-  echo "Usage: $0 -rpluaf"
+  echo "Usage: $0 -rplusaf"
   echo "-r       Install Python requirements"
   echo "-l       Run lint checks for Python code, Provenance MCF files, and code complexity"
-  echo "-p       Run Python tests in specified folder, e.g. ./run_tests.sh -p util"
-  echo "-u       Run all Python unit tests"
-  echo "-a       Run all checks (unit tests and lint)"
+  echo "-p       Run Python tests in specified file or folder, e.g. ./run_tests.sh -p util"
+  echo "-u       Run all Python unit tests (excluding StatVar import regression tests)"
+  echo "-s       Run StatVar import regression tests (statvar_imports/statvar_imports_test.py)"
+  echo "-a       Run all checks (unit tests, StatVar import tests, and lint)"
   echo "-f       Fix lint"
   exit 1
 }
@@ -214,19 +214,24 @@ while getopts rp:lusiaf OPTION; do
         ;;
     p)
         echo "### Running Python tests in ${OPTARG}"
-        run_py_test ${OPTARG}
+        run_py_test "${OPTARG}"
         ;;
     u)
         echo "### Running all Python unit tests"
         run_all_py_tests
+        ;;
+    s)
+        echo "### Running StatVar import regression tests"
+        run_statvar_import_tests
         ;;
     f)
         echo "### Fixing lint errors"
         run_py_lint_fix
         ;;
     a)
-        echo "### Running all checks (unit tests and lint)"
+        echo "### Running all checks (unit tests, StatVar import tests, and lint)"
         run_all_py_tests
+        run_statvar_import_tests
         run_py_lint_test
         ;;
     *)

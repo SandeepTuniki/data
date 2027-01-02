@@ -16,7 +16,7 @@ import os
 from os import path
 import unittest
 
-from india_udise.udise_schools_with_functional_toilet.preprocess import UDISESchoolsWithFunctionalToilet
+from scripts.india_udise.udise_schools_with_functional_toilet.preprocess import UDISESchoolsWithFunctionalToilet
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

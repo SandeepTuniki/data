@@ -32,19 +32,12 @@ can set the `cache_file` argument to a file path.
 
 """
 
-import os
-import sys
 import threading
 
 import requests
 
-# Allows the following module imports to work when running as a script
-sys.path.append(
-    os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))))
-
-import aa_isocode2dcid
-import alpha2_to_dcid
+from util import aa_isocode2dcid
+from util import alpha2_to_dcid
 
 _LOCK = threading.Lock()
 

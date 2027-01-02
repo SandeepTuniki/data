@@ -24,9 +24,10 @@ import csv
 from io import UnsupportedOperation
 
 from absl import logging
-from file_dict_io.base import FileDictIO
-from file_dict_io.base import get_file_extension
 import file_util
+
+from .base import FileDictIO
+from .base import get_file_extension
 
 
 def is_tsv_file(filename: str) -> bool:

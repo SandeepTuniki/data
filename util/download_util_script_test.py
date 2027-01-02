@@ -7,8 +7,9 @@ from unittest import mock
 import zipfile
 
 from absl import flags
-import download_util_script
 from requests.exceptions import HTTPError
+
+from util import download_util_script
 
 
 class DownloadFileTest(unittest.TestCase):

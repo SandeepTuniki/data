@@ -16,8 +16,9 @@ import os
 from os import path
 import unittest
 
-from india_udise.udise_schools_having_library.preprocess import UDISESchoolsHavingLibrary
 import pandas as pd
+
+from scripts.india_udise.udise_schools_having_library.preprocess import UDISESchoolsHavingLibrary
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

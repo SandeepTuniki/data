@@ -10,6 +10,19 @@ steps:
     - |
       ./run_tests.sh -r
 
+- id: "Lint and format checks"
+  name: python:3.12.8
+  entrypoint: /bin/sh
+  waitFor:
+  - "Install dependencies"
+  env:
+    - PYTHON_REQUIREMENTS_INSTALLED=true
+    - REQUIRE_SCC=true
+  args:
+    - -c
+    - |
+      ./tools/lint/install_scc_ci.sh && ./run_tests.sh -l
+
 - id: "Run unit tests"
   name: python:3.12.8
   entrypoint: /bin/sh
@@ -24,18 +37,17 @@ steps:
     - |
       ./run_tests.sh -u
 
-- id: "Lint and format checks"
+- id: "Run StatVar import tests"
   name: python:3.12.8
   entrypoint: /bin/sh
   waitFor:
-  - "Install dependencies"
+  - "Run unit tests"
   env:
     - PYTHON_REQUIREMENTS_INSTALLED=true
-    - REQUIRE_SCC=true
   args:
     - -c
     - |
-      ./tools/lint/install_scc_ci.sh && ./run_tests.sh -l
+      ./run_tests.sh -s
 
 # TODO(rsned): Uncomment once the existing source files are updated to pass lint.
 #- id: python_lint

@@ -19,8 +19,8 @@ import os
 from os import path
 import sys
 
-from india_udise.common.base_school_data import BASE_DATA_FOLDER
-from india_udise.common.base_school_data import UDISEIndiaSchoolDataLoaderBase
+from scripts.india_udise.common.base_school_data import BASE_DATA_FOLDER
+from scripts.india_udise.common.base_school_data import UDISEIndiaSchoolDataLoaderBase
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

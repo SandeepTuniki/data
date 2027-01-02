@@ -19,8 +19,9 @@ import tempfile
 import unittest
 
 from absl import app
-from property_value_cache import PropertyValueCache
-from property_value_cache import flatten_dict
+
+from tools.statvar_importer.property_value_cache import PropertyValueCache
+from tools.statvar_importer.property_value_cache import flatten_dict
 
 
 class PropertyValueCacheTest(unittest.TestCase):

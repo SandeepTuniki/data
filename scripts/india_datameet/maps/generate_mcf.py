@@ -18,8 +18,9 @@ import os
 
 from absl import app
 from absl import flags
-from india.formatters import CodeFormatter
-from india.geo.states import IndiaStatesMapper
+
+from scripts.india.formatters import CodeFormatter
+from scripts.india.geo.states import IndiaStatesMapper
 
 FLAGS = flags.FLAGS
 

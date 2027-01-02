@@ -15,7 +15,7 @@
 
 import unittest
 
-from semantic_matcher import SemanticMatcher
+from tools.statvar_importer.semantic_matcher import SemanticMatcher
 
 
 class SemanticMatcherTest(unittest.TestCase):

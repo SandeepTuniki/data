@@ -15,14 +15,10 @@
 
 import json
 import os
-import sys
 import unittest
 from unittest import mock
 
-sys.path.append(
-    os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))))
-import latlng2place_mapsapi
+from util import latlng2place_mapsapi
 
 _TESTDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                         'test_data')
@@ -47,7 +43,7 @@ def _mock_tahiti(url):
 
 class Latlng2PlaceMapsAPITest(unittest.TestCase):
 
-    @mock.patch('latlng2place_mapsapi._call_rpc')
+    @mock.patch('util.latlng2place_mapsapi._call_rpc')
     def test_aa2(self, mock_mapi):
         with open(os.path.join(_TESTDIR, 'mapsapi_aa2.json')) as fp:
             mock_mapi.return_value = json.load(fp)
@@ -56,7 +52,7 @@ class Latlng2PlaceMapsAPITest(unittest.TestCase):
             ll2p.resolve(31.6334677, 74.7300352),
             ['wikidataId/Q202822', 'wikidataId/Q22424', 'country/IND'])
 
-    @mock.patch('latlng2place_mapsapi._call_rpc')
+    @mock.patch('util.latlng2place_mapsapi._call_rpc')
     def test_country(self, mock_mapi):
         mock_mapi.side_effect = _mock_tahiti
         ll2p = latlng2place_mapsapi.Resolver(api_key='DoesNotMatterKey')

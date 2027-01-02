@@ -16,7 +16,7 @@
 import os
 import unittest
 
-import schema_resolver
+from tools.statvar_importer.schema import schema_resolver
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 

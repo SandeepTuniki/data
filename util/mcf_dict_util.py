@@ -62,7 +62,7 @@ from typing import Dict, Optional, Union
 _MODULE_DIR = os.path.dirname(os.path.realpath(__file__))
 path.insert(1, os.path.join(_MODULE_DIR, '../'))
 
-from dc_api_wrapper import dc_api_is_defined_dcid
+from util.dc_api_wrapper import dc_api_is_defined_dcid
 
 PREFIX_LIST = ['dcs', 'dcid', 'l', 'schema']
 

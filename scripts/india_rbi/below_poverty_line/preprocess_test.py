@@ -17,7 +17,7 @@ import os
 import tempfile
 import unittest
 
-from india_rbi.below_poverty_line.preprocess import BelowPovertyLineDataLoader
+from scripts.india_rbi.below_poverty_line.preprocess import BelowPovertyLineDataLoader
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

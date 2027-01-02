@@ -14,7 +14,7 @@
 
 import unittest
 
-from india.geo.states import IndiaStatesMapper
+from scripts.india.geo.states import IndiaStatesMapper
 
 
 class TestPreprocess(unittest.TestCase):

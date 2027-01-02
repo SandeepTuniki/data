@@ -16,20 +16,14 @@
 import csv
 from io import UnsupportedOperation
 import os
-import sys
 import tempfile
 import unittest
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_UTIL_DIR = os.path.dirname(_SCRIPT_DIR)
-if _UTIL_DIR not in sys.path:
-    sys.path.insert(0, _UTIL_DIR)
-
-from file_dict_io import AvroFileDictIO
-from file_dict_io import McfFileDictIO
-from file_dict_io import ShardedFileDictIO
-from file_dict_io import is_sharded_file
-from file_dict_io import open_dict_file
+from util.file_dict_io import AvroFileDictIO
+from util.file_dict_io import McfFileDictIO
+from util.file_dict_io import ShardedFileDictIO
+from util.file_dict_io import is_sharded_file
+from util.file_dict_io import open_dict_file
 
 
 class ShardedFileDictIOTest(unittest.TestCase):
@@ -170,7 +164,7 @@ class ShardedFileDictIOTest(unittest.TestCase):
             self.assertCountEqual(data, read_rows)
 
     def test_shard_options_prefix_column_naming_and_files(self):
-        from file_sharder import shard_file
+        from util.file_sharder import shard_file
 
         data = [
             {

@@ -19,7 +19,7 @@ import os
 from os import path
 import sys
 
-from india_udise.common.base import UDISEIndiaDataLoaderBase
+from scripts.india_udise.common.base import UDISEIndiaDataLoaderBase
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

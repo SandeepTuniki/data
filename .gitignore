@@ -25,6 +25,7 @@ import-automation/executor/config_override.json
 .datacommons/
 
 .venv/
+.pytest_cache/
 
 # Track only the Antigravity skill registry under .agents. The directory can
 # otherwise be ignored by a developer's global Git configuration.

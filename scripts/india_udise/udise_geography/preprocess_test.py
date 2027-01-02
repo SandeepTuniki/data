@@ -15,7 +15,7 @@
 import os
 import unittest
 
-from india_udise.udise_geography.preprocess import UDISEGeography
+from scripts.india_udise.udise_geography.preprocess import UDISEGeography
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

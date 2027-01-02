@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 # Set up paths as in validator_goldens.py
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_DATA_DIR = os.path.join(_SCRIPT_DIR.split('/data/')[0], 'data')
+_DATA_DIR = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
 sys.path.append(_SCRIPT_DIR)
 sys.path.append(os.path.dirname(_SCRIPT_DIR))
 sys.path.append(_DATA_DIR)

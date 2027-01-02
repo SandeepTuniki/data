@@ -24,8 +24,9 @@ from io import UnsupportedOperation
 import json
 
 from absl import logging
-from file_dict_io.base import FileDictIO
-from file_dict_io.base import get_file_extension
+
+from .base import FileDictIO
+from .base import get_file_extension
 
 
 def is_jsonl_file(filename: str) -> bool:

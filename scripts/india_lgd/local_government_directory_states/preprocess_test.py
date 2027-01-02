@@ -15,7 +15,7 @@
 import os
 import unittest
 
-from india_lgd.local_government_directory_states.preprocess import LocalGovermentDirectoryStatesDataLoader
+from scripts.india_lgd.local_government_directory_states.preprocess import LocalGovermentDirectoryStatesDataLoader
 
 # module_dir_ is the path to where this test is running from.
 module_dir_ = os.path.dirname(__file__)

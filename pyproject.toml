@@ -1,0 +1,4 @@
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+pythonpath = ["."]
+python_files = ["*_test.py"]

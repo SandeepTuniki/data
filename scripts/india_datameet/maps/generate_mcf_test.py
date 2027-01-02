@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 
-from .generate_mcf import generate
+from scripts.india_datameet.maps.generate_mcf import generate
 
 _CODEDIR = os.path.dirname(os.path.realpath(__file__))
 _RAW_DATA_DIR = os.path.join(_CODEDIR, 'testdata', 'input')

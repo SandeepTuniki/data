@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from xml.parsers.expat import ExpatError
 
-import xml_to_json
+from util import xml_to_json
 
 
 class XMLToJsonConverterTest(unittest.TestCase):

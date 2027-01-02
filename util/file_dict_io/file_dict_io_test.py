@@ -16,25 +16,18 @@
 from io import BytesIO
 from io import UnsupportedOperation
 import os
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_UTIL_DIR = os.path.dirname(_SCRIPT_DIR)
-for _path in (_SCRIPT_DIR, _UTIL_DIR):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
-
-from file_dict_io import AvroFileDictIO
-from file_dict_io import CsvFileDictIO
-from file_dict_io import FileDictIO
-from file_dict_io import JsonFileDictIO
-from file_dict_io import McfFileDictIO
-from file_dict_io import ShardedFileDictIO
-from file_dict_io import open_dict_file
-from file_dict_io import open_file_dict
+from util.file_dict_io import AvroFileDictIO
+from util.file_dict_io import CsvFileDictIO
+from util.file_dict_io import FileDictIO
+from util.file_dict_io import JsonFileDictIO
+from util.file_dict_io import McfFileDictIO
+from util.file_dict_io import ShardedFileDictIO
+from util.file_dict_io import open_dict_file
+from util.file_dict_io import open_file_dict
 
 
 class FileDictIORegistryAndFactoryTest(unittest.TestCase):

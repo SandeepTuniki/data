@@ -14,7 +14,7 @@
 
 import unittest
 
-from india.formatters import CodeFormatter
+from scripts.india.formatters import CodeFormatter
 
 
 class TestPreprocess(unittest.TestCase):

@@ -14,7 +14,7 @@
 
 import unittest
 
-from india.geo.districts import IndiaDistrictsMapper
+from scripts.india.geo.districts import IndiaDistrictsMapper
 
 
 class TestPreprocess(unittest.TestCase):

@@ -16,8 +16,9 @@ __author__ = ["Thejesh GN (i@thejeshgn.com)"]
 
 import os
 
-from india.geo.districts import IndiaDistrictsMapper
 import pandas as pd
+
+from scripts.india.geo.districts import IndiaDistrictsMapper
 
 PINCODE_TMCF = """Node: E:IndiaPost->E{index}
 typeOf: dcs:PinCodeArea

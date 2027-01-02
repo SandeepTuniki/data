@@ -14,19 +14,13 @@
 """Unit tests for `McfFileDictIO` and `is_mcf_file`."""
 
 import os
-import sys
 import tempfile
 import unittest
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_UTIL_DIR = os.path.dirname(_SCRIPT_DIR)
-if _UTIL_DIR not in sys.path:
-    sys.path.insert(0, _UTIL_DIR)
-
-from file_dict_io import McfFileDictIO
-from file_dict_io import get_record_dcid
-from file_dict_io import is_mcf_file
-from file_dict_io import open_dict_file
+from util.file_dict_io import McfFileDictIO
+from util.file_dict_io import get_record_dcid
+from util.file_dict_io import is_mcf_file
+from util.file_dict_io import open_dict_file
 
 
 class McfFileDictIOTest(unittest.TestCase):

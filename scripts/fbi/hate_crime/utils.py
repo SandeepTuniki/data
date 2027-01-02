@@ -16,8 +16,9 @@ import csv
 import os
 import sys
 
-from geo_id_resolver import convert_to_place_dcid
 import pandas as pd
+
+from scripts.fbi.hate_crime.geo_id_resolver import convert_to_place_dcid
 
 # Allows the following module imports to work when running as a script
 _SCRIPT_PATH = os.path.dirname(os.path.abspath(__file__))

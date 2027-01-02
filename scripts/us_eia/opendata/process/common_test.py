@@ -14,27 +14,22 @@
 """Test for common.py"""
 
 import os
-import sys
 import tempfile
 import unittest
 
 from absl import logging
 
-# Allows the following module imports to work when running as a script.
-# relative to scripts/
-module_dir_ = os.path.dirname(__file__)
-sys.path.insert(0, module_dir_)
-from us_eia.opendata.process import coal
-from us_eia.opendata.process import common
-from us_eia.opendata.process import elec
-from us_eia.opendata.process import intl
-from us_eia.opendata.process import ng
-from us_eia.opendata.process import nuclear
-from us_eia.opendata.process import pet
-from us_eia.opendata.process import seds
-from us_eia.opendata.process import total
+from scripts.us_eia.opendata.process import coal
+from scripts.us_eia.opendata.process import common
+from scripts.us_eia.opendata.process import elec
+from scripts.us_eia.opendata.process import intl
+from scripts.us_eia.opendata.process import ng
+from scripts.us_eia.opendata.process import nuclear
+from scripts.us_eia.opendata.process import pet
+from scripts.us_eia.opendata.process import seds
+from scripts.us_eia.opendata.process import total
 
-module_dir_ = os.path.dirname(module_dir_)
+module_dir_ = os.path.dirname(os.path.dirname(__file__))
 
 # module_dir_ is the path to where this test is running from.
 

@@ -25,8 +25,9 @@ import os
 
 from absl import logging
 import fastavro
-from file_dict_io.base import FileDictIO
-from file_dict_io.base import get_file_extension
+
+from .base import FileDictIO
+from .base import get_file_extension
 
 
 def is_avro_file(filename: str) -> bool:

@@ -23,9 +23,10 @@ Example:
 from io import UnsupportedOperation
 
 from absl import logging
-from file_dict_io.base import FileDictIO
-from file_dict_io.base import get_file_extension
 import mcf_file_util
+
+from .base import FileDictIO
+from .base import get_file_extension
 
 _READ_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB raw read buffer
 _BINARY_SUPPORTED_ENCODINGS = frozenset(

@@ -16,7 +16,7 @@
 import time
 import unittest
 
-from timer import Timer
+from util.timer import Timer
 
 
 class TimerTest(unittest.TestCase):

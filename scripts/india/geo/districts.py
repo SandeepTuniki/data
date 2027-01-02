@@ -14,8 +14,9 @@
 
 import os
 
-from india.geo.states import IndiaStatesMapper
 import pandas as pd
+
+from scripts.india.geo.states import IndiaStatesMapper
 
 __author__ = ["Thejesh GN (i@thejeshgn.com)"]
 

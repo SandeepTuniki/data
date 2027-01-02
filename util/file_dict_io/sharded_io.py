@@ -40,17 +40,18 @@ import threading
 from absl import logging
 from counters import CounterOptions
 from counters import Counters
-from file_dict_io.avro_io import is_avro_file
-from file_dict_io.base import FileDictIO
-from file_dict_io.csv_io import is_csv_file
-from file_dict_io.json_io import is_json_file
-from file_dict_io.json_io import is_jsonl_file
-from file_dict_io.mcf_io import NODE_ID_PROPS
-from file_dict_io.mcf_io import McfFileDictIO
-from file_dict_io.mcf_io import get_record_dcid
-from file_dict_io.mcf_io import is_mcf_file
 import file_util
 import mcf_file_util
+
+from .avro_io import is_avro_file
+from .base import FileDictIO
+from .csv_io import is_csv_file
+from .json_io import is_json_file
+from .json_io import is_jsonl_file
+from .mcf_io import NODE_ID_PROPS
+from .mcf_io import McfFileDictIO
+from .mcf_io import get_record_dcid
+from .mcf_io import is_mcf_file
 
 # Defaults
 _DEFAULT_RECORDS_PER_SHARD = 100000
